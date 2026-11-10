@@ -367,6 +367,11 @@ RuntimeDirectoryMode=0750
 AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_NICE
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_NICE
 NoNewPrivileges=true
+# Delegate the service's own cgroup subtree so the runtime account can
+# create the per-firecracker memcg shards inside it even on hosts where
+# the global /sys/fs/cgroup/aenv base is not writable and CAP_SYS_ADMIN
+# is dropped from the bounding set.
+Delegate=yes
 UMask=0027
 LimitNOFILE=1048576
 LimitMEMLOCK=infinity

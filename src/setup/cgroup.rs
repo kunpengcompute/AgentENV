@@ -16,8 +16,9 @@ use nix::unistd::{chown, Gid};
 use tracing::{info, warn};
 
 use crate::cfg::CpusetTopology;
+use crate::privileges::{spawn_scoped, ScopedSpawnSpec};
 use crate::sandbox::firecracker::cgroup::{
-    base_dir, cgroup_v2_root, ensure_leaf_pool, remove_unoccupied_leaves,
+    base_dir, cgroup_v2_root, ensure_leaf_pool, first_leaf, migrate, remove_unoccupied_leaves,
 };
 
 /// Controllers enabled down to the base: `memory` charges each leaf's
@@ -34,8 +35,10 @@ pub(super) fn provision(runtime_gid: Gid) -> Result<()> {
         return Ok(());
     };
     let base = prepare_base(root)?;
-    // Leaves are created by the server itself and stay owned by it; group
-    // write on the base is all the account needs.
+    // Group write on the base lets the runtime account create and own its
+    // leaves, but migrating a spawned process between cgroups additionally
+    // needs write access to the common ancestor's cgroup.procs — provided
+    // by CAP_SYS_ADMIN (the installed unit) or a delegated service cgroup.
     chown(&base, None, Some(runtime_gid))
         .with_context(|| format!("set runtime group ownership on {}", base.display()))?;
     fs::set_permissions(&base, fs::Permissions::from_mode(0o775))
@@ -46,32 +49,74 @@ pub(super) fn provision(runtime_gid: Gid) -> Result<()> {
 /// Self-provisions the base during normal server startup, so privileged
 /// servers get the isolation without running `--setup-host` first, then
 /// creates the fixed leaf pool of `[firecracker] cgroup_pool_size` leaves,
-/// bound per `[firecracker] cgroup_cpuset_topology`.
-/// Best-effort: an unprivileged server that cannot create the base stays
-/// quiet here, and the per-spawn attach warns once with the setup-host hint.
-pub(super) fn ensure_runtime_base(pool_size: usize, topology: CpusetTopology) {
+/// bound per `[firecracker] cgroup_cpuset_topology`, and self-checks that
+/// the migration into a shard actually works. An unprivileged server whose
+/// provisioning failed falls back to its delegated subtree inside the pool
+/// creation, or runs ungrouped with the reason logged.
+pub(super) async fn ensure_runtime_base(pool_size: usize, topology: CpusetTopology) {
     let Some(root) = cgroup_v2_root() else {
         warn!("no cgroup v2 hierarchy; per-firecracker memcg isolation is unavailable");
         return;
     };
     match prepare_base(root) {
         Ok(base) => {
-            // The leaf pool lived in the previous process's memory; reclaim
-            // the non-pooled leaves it left behind, then reuse or create the
-            // pooled slots before spawns begin.
-            remove_unoccupied_leaves(pool_size);
-            ensure_leaf_pool(pool_size, topology);
-            info!(
-                path = %base.display(),
-                "firecracker cgroup base is ready"
-            )
+            info!(path = %base.display(), "firecracker cgroup base is ready")
         }
         Err(err) => warn!(
             "could not provision the firecracker cgroup base at startup ({err:#}); \
-             per-sandbox memcg isolation stays off until the server starts \
-             privileged or `server --setup-host` runs as root"
+             the shard pool falls back to a delegated service cgroup or stays off"
         ),
     }
+    // The leaf pool lived in the previous process's memory; reclaim the
+    // non-pooled leaves it left behind, then reuse or create the pooled
+    // slots before spawns begin, and prove the migration path works.
+    remove_unoccupied_leaves(pool_size);
+    ensure_leaf_pool(pool_size, topology);
+    self_check_shard_migration().await;
+}
+
+/// Proves the cgroup migration path once at startup by moving a real
+/// short-lived child into a shard leaf, and publishes the outcome as a
+/// gauge so a host that silently lost memcg isolation is detectable.
+async fn self_check_shard_migration() {
+    let Some(leaf) = first_leaf() else {
+        return;
+    };
+    let spec = ScopedSpawnSpec {
+        argv: vec![
+            std::ffi::CString::from(c"/bin/sh"),
+            std::ffi::CString::from(c"-c"),
+            std::ffi::CString::from(c"sleep 30"),
+        ],
+        cwd: None,
+        stdout: None,
+        stderr: None,
+        process_group: false,
+        netns: None,
+        fd_handoff: None,
+        capabilities: &[],
+    };
+    let child = match spawn_scoped(spec).await {
+        Ok(child) => child,
+        Err(err) => {
+            warn!(
+                error = %err,
+                "cgroup shard self-check could not spawn its probe process"
+            );
+            return;
+        }
+    };
+    let attachable = migrate(child.id(), &leaf).is_ok();
+    metrics::gauge!("agentenv_cgroup_shard_attachable").set(f64::from(u8::from(attachable)));
+    if !attachable {
+        warn!(
+            leaf = %leaf.display(),
+            "cgroup shard self-check failed: firecracker processes will run ungrouped. \
+             Grant CAP_SYS_ADMIN, run `server --setup-host`, or delegate the service cgroup"
+        );
+    }
+    // Dropping the handle SIGKILLs the probe and reaps it.
+    drop(child);
 }
 
 /// Creates the base and enables the memory controller down to it, then the

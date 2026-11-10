@@ -143,12 +143,14 @@ pub async fn ensure_environment(
     ublk::check()?;
 
     // 4. Per-firecracker memcg base: privileged servers self-provision here;
-    //    unprivileged ones rely on `server --setup-host` having run. The leaf
-    //    pool is created once, sized and topology-bound by config.
+    //    unprivileged ones rely on `server --setup-host` having run or on a
+    //    delegated service cgroup. The leaf pool is created once, sized and
+    //    topology-bound by config, and the migration path is self-checked.
     cgroup::ensure_runtime_base(
         config.firecracker.cgroup_pool_size,
         config.firecracker.cgroup_cpuset_topology,
-    );
+    )
+    .await;
 
     // 5. Download dependencies and generate overlaybd runtime configs.
     ensure_dependencies(config).await?;

@@ -24,9 +24,15 @@
 //! under that same mutex. Startup reconciliation removes leaves a previous
 //! run left behind whose processes are gone, but keeps the shard slots.
 //!
-//! The server runs as the non-root runtime account, so `server --setup-host`
-//! provisions the base and hands it to the runtime group; this module only
-//! creates the shards in it at startup.
+//! The server runs as the non-root runtime account. It either uses the
+//! base `server --setup-host` provisions (`/sys/fs/cgroup/aenv`, handed
+//! to the runtime group) or, when that base is not writable and the
+//! service runs under a delegated cgroup (systemd `Delegate=yes`), builds
+//! the pool inside its own delegated subtree — the only other place a
+//! non-root process may both create leaves and migrate its children into
+//! them (a cgroup v2 migration also needs write access to the common
+//! ancestor of the source and destination cgroups). Startup self-checks
+//! the migration path so a mis-provisioned host is visible immediately.
 //!
 //! An optional `[firecracker] cgroup_cpuset_topology` additionally binds
 //! each shard to one hardware domain via cpuset when the pool is created:
@@ -64,15 +70,41 @@ const LEAF_PREFIX: &str = "firecracker-";
 /// reconciliation keeps the directory or reclaims it.
 const SLOT_PREFIX: &str = "firecracker-slot-";
 
-/// Set after the first isolation failure so a mis-provisioned host warns once
-/// instead of once per spawned process.
-static UNAVAILABLE_WARNED: AtomicBool = AtomicBool::new(false);
 /// Set when the leaf pool was created, so `ensure_leaf_pool` runs once.
 static POOL_READY: AtomicBool = AtomicBool::new(false);
 /// Round-robin cursor over the shard leaves.
 static NEXT_LEAF: AtomicU64 = AtomicU64::new(0);
 /// The shard leaves, in creation order.
 static LEAVES: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// The pool's base cgroup, decided once at startup.
+struct ResolvedBase {
+    path: PathBuf,
+    /// `"provisioned"` (the setup-host base) or `"delegated"` (the service's
+    /// own delegated subtree).
+    source: &'static str,
+}
+
+static RESOLVED_BASE: LazyLock<Option<ResolvedBase>> = LazyLock::new(|| {
+    let root = cgroup_v2_root()?;
+    let global = base_dir(root);
+    if can_create_leaves(&global) {
+        return Some(ResolvedBase {
+            path: global,
+            source: "provisioned",
+        });
+    }
+    // Without write access to the global base only a delegated subtree of
+    // our own cgroup allows both creating leaves and migrating into them.
+    let delegated = own_cgroup(root)?.join(BASE_DIR_NAME);
+    if (fs::create_dir(&delegated).is_ok() || delegated.is_dir()) && can_create_leaves(&delegated) {
+        return Some(ResolvedBase {
+            path: delegated,
+            source: "delegated",
+        });
+    }
+    None
+});
 
 /// The cgroup v2 unified hierarchy, or `None` on hosts without one.
 pub(crate) fn cgroup_v2_root() -> Option<&'static Path> {
@@ -83,6 +115,33 @@ pub(crate) fn cgroup_v2_root() -> Option<&'static Path> {
 /// The base cgroup under `root` that holds the leaf pool.
 pub(crate) fn base_dir(root: &Path) -> PathBuf {
     root.join(BASE_DIR_NAME)
+}
+
+/// Whether the account may create shard leaves under `base`: creating one
+/// throwaway cgroup and removing it again is the cheapest definitive probe.
+fn can_create_leaves(base: &Path) -> bool {
+    let probe = base.join(format!("{SLOT_PREFIX}probe"));
+    match fs::create_dir(&probe) {
+        Ok(()) => {
+            let _ = fs::remove_dir(&probe);
+            true
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => true,
+        Err(_) => false,
+    }
+}
+
+/// The server's own cgroup from `/proc/self/cgroup`, joined onto the
+/// hierarchy root.
+fn own_cgroup(root: &Path) -> Option<PathBuf> {
+    own_cgroup_from(&fs::read_to_string("/proc/self/cgroup").ok()?, root)
+}
+
+/// The parsing half of [`own_cgroup`], over the `0::/…`-style v2 entry.
+fn own_cgroup_from(cgroup_file: &str, root: &Path) -> Option<PathBuf> {
+    let entry = cgroup_file.lines().find(|line| line.contains("::"))?;
+    let path = entry.split("::").nth(1)?.trim().trim_start_matches('/');
+    (!path.is_empty()).then(|| root.join(path))
 }
 
 fn is_leaf_name(name: &str) -> bool {
@@ -103,10 +162,10 @@ fn slot_index(name: &str) -> Option<usize> {
 /// Leaves that still hold a live process are left alone. Called once at
 /// server startup, before any spawn can race it.
 pub(crate) fn remove_unoccupied_leaves(pool_size: usize) {
-    let Some(root) = cgroup_v2_root() else {
+    let Some(base) = RESOLVED_BASE.as_ref() else {
         return;
     };
-    remove_unoccupied_leaves_in(&base_dir(root), pool_size);
+    remove_unoccupied_leaves_in(&base.path, pool_size);
 }
 
 /// The filesystem half of [`remove_unoccupied_leaves`], against any
@@ -116,6 +175,7 @@ fn remove_unoccupied_leaves_in(base: &Path, pool_size: usize) {
         return;
     };
     let mut removed = 0;
+    let mut occupied = 0;
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -124,6 +184,13 @@ fn remove_unoccupied_leaves_in(base: &Path, pool_size: usize) {
             continue;
         };
         let procs = fs::read_to_string(entry.path().join("cgroup.procs")).ok();
+        if procs
+            .as_deref()
+            .is_some_and(|procs| !procs.trim().is_empty())
+        {
+            occupied += 1;
+            continue;
+        }
         if !is_removable_leaf(&name, procs.as_deref(), pool_size) {
             continue;
         }
@@ -138,6 +205,17 @@ fn remove_unoccupied_leaves_in(base: &Path, pool_size: usize) {
         } else {
             removed += 1;
         }
+    }
+    // Surviving occupants are firecracker processes a previous server (or a
+    // crash) left behind; they keep sharing their shard by design, but the
+    // count makes the leftovers visible.
+    metrics::gauge!("agentenv_cgroup_shards_occupied").set(occupied as f64);
+    if occupied > 0 {
+        info!(
+            occupied,
+            base = %base.display(),
+            "firecracker cgroup leaves still hold live processes from a previous run"
+        );
     }
     if removed > 0 {
         info!(
@@ -173,18 +251,36 @@ pub(crate) fn ensure_leaf_pool(pool_size: usize, topology: CpusetTopology) {
     if pool_size == 0 || POOL_READY.swap(true, Ordering::Relaxed) {
         return;
     }
-    let Some(root) = cgroup_v2_root() else {
+    let Some(resolved) = RESOLVED_BASE.as_ref() else {
+        warn!(
+            "no writable cgroup base for firecracker memcg shards; every firecracker \
+             runs ungrouped. Run `server --setup-host` as root, grant the service \
+             CAP_SYS_ADMIN, or run it under a delegated cgroup (Delegate=yes)"
+        );
         return;
     };
-    let base = base_dir(root);
     let bindings = topology_bindings(topology);
     if topology != CpusetTopology::None && bindings.is_none() {
-        warn!(
-            ?topology,
-            "no usable CPU topology groups; firecracker cgroup shards stay unbound"
-        );
+        if matches!(topology, CpusetTopology::Ccl) && !cfg!(target_arch = "aarch64") {
+            // Documented behavior: ccl is shaped for arm64 cluster
+            // topology, other architectures run unbound shards.
+            info!(
+                ?topology,
+                "ccl topology applies on aarch64 only; firecracker cgroup shards stay unbound"
+            );
+        } else {
+            warn!(
+                ?topology,
+                "no usable CPU topology groups; firecracker cgroup shards stay unbound"
+            );
+        }
     }
-    let pooled = ensure_leaf_pool_in(&base, pool_size, topology, bindings.as_deref());
+    info!(
+        base = %resolved.path.display(),
+        source = resolved.source,
+        "using firecracker cgroup shard base"
+    );
+    let pooled = ensure_leaf_pool_in(&resolved.path, pool_size, topology, bindings.as_deref());
     *LEAVES.lock().unwrap() = pooled;
 }
 
@@ -247,42 +343,62 @@ fn ensure_leaf_pool_in(
 /// round-robin.
 ///
 /// Isolation stays best-effort like the adjacent `oom_score_adj` write:
-/// without a provisioned base the process runs ungrouped and the reason is
-/// logged once, not once per spawn.
+/// without a provisioned base the process runs ungrouped. Every failure
+/// warns and counts, so a host that silently lost isolation stays visible
+/// instead of logging once and going quiet.
 pub(crate) fn attach(pid: u32) {
-    if cgroup_v2_root().is_none() {
+    let Some(leaf) = next_leaf() else {
         debug!(
             pid,
-            "no cgroup v2 hierarchy; firecracker runs without a per-instance cgroup"
+            "no cgroup shard leaves; firecracker runs ungrouped (the startup logs say why)"
         );
         return;
-    }
-    let leaf = {
-        let leaves = LEAVES.lock().unwrap();
-        if leaves.is_empty() {
-            // Only a pool_size of 0 or a failed startup provisioning lands
-            // here, and both already said so at startup.
-            debug!(pid, "no cgroup shard leaves; firecracker runs ungrouped");
-            return;
-        }
-        let index = NEXT_LEAF.fetch_add(1, Ordering::Relaxed) as usize % leaves.len();
-        leaves[index].clone()
     };
     // posix_spawn has returned, so exec has been initiated: the move can
     // still race firecracker's earliest startup, but its large allocations
     // (guest memory) only happen later, on the snapshot load path, and the
     // whole thread group moves either way.
-    if let Err(err) = fs::write(leaf.join("cgroup.procs"), pid.to_string()) {
-        let message = format!(
-            "failed to move firecracker into its cgroup shard leaf: {err:#}; \
-             run `server --setup-host` as root to provision it"
+    if let Err(err) = migrate(pid, &leaf) {
+        metrics::counter!("agentenv_cgroup_shard_attach_failures_total").increment(1);
+        warn!(
+            pid,
+            leaf = %leaf.display(),
+            error = %err,
+            "failed to move firecracker into its cgroup shard; it runs ungrouped. \
+             Grant CAP_SYS_ADMIN, run `server --setup-host`, or delegate the service cgroup"
         );
-        if !UNAVAILABLE_WARNED.swap(true, Ordering::Relaxed) {
-            warn!(pid, leaf = %leaf.display(), "{message}");
-        } else {
-            debug!(pid, leaf = %leaf.display(), "{message}");
-        }
     }
+}
+
+/// The next shard leaf, round-robin, or `None` while the pool is off.
+fn next_leaf() -> Option<PathBuf> {
+    let leaves = LEAVES.lock().unwrap();
+    if leaves.is_empty() {
+        return None;
+    }
+    let index = NEXT_LEAF.fetch_add(1, Ordering::Relaxed) as usize % leaves.len();
+    Some(leaves[index].clone())
+}
+
+/// The first shard leaf, for the startup self-check.
+pub(crate) fn first_leaf() -> Option<PathBuf> {
+    LEAVES.lock().unwrap().first().cloned()
+}
+
+/// Writes `pid` into the leaf's `cgroup.procs` and verifies the migration
+/// took effect by reading the leaf back: a cgroup v2 migration also needs
+/// write access to the common ancestor of the source and destination
+/// cgroups, and without it the write itself fails — but a kernel that
+/// silently kept the process in place must not pass unnoticed either.
+pub(crate) fn migrate(pid: u32, leaf: &Path) -> std::io::Result<()> {
+    fs::write(leaf.join("cgroup.procs"), pid.to_string())?;
+    let procs = fs::read_to_string(leaf.join("cgroup.procs"))?;
+    if !procs.lines().any(|line| line.trim() == pid.to_string()) {
+        return Err(std::io::Error::other(
+            "pid is absent from the shard leaf after the cgroup.procs write",
+        ));
+    }
+    Ok(())
 }
 
 /// The cpuset masks written into one pool shard leaf: kernel-format
@@ -617,6 +733,43 @@ mod tests {
         for dir in kept {
             assert!(dir.is_dir(), "{} should be kept", dir.display());
         }
+    }
+
+    #[test]
+    fn own_cgroup_parses_the_v2_entry() {
+        let root = Path::new("/sys/fs/cgroup");
+        assert_eq!(
+            own_cgroup_from("0::/system.slice/aenv.service\n", root).as_deref(),
+            Some(Path::new("/sys/fs/cgroup/system.slice/aenv.service"))
+        );
+        // Hybrid mounts list v1 controllers first; the v2 entry still wins.
+        assert!(own_cgroup_from("11:freezer:/\n0::/system.slice/aenv.service\n", root).is_some());
+        // A root-level own cgroup (or no v2 entry at all) has no path.
+        assert!(own_cgroup_from("0::/\n", root).is_none());
+        assert!(own_cgroup_from("11:freezer:/\n", root).is_none());
+    }
+
+    #[test]
+    fn leaf_creation_probe_requires_a_writable_base() {
+        let base = tempfile::tempdir().unwrap();
+        // Creating and removing the throwaway probe leaf succeeds twice in a
+        // row; a missing base cannot host leaves.
+        assert!(can_create_leaves(base.path()));
+        assert!(can_create_leaves(base.path()));
+        assert!(!can_create_leaves(&base.path().join("missing")));
+    }
+
+    #[test]
+    fn migrate_verifies_the_pid_landed_in_the_leaf() {
+        let base = tempfile::tempdir().unwrap();
+        let leaf = base.path().join("firecracker-slot-0");
+        fs::create_dir(&leaf).unwrap();
+
+        assert!(migrate(4242, &leaf).is_ok());
+        assert_eq!(
+            fs::read_to_string(leaf.join("cgroup.procs")).unwrap(),
+            "4242"
+        );
     }
 
     #[test]
