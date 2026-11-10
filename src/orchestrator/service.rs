@@ -954,7 +954,9 @@ where
                 warn!("running sandbox is missing a runtime proxy route");
                 ProxyLookupResult::RouteMissing
             }
-            Some(metadata) if metadata.state == SandboxState::Paused => {
+            Some(metadata)
+                if matches!(metadata.state, SandboxState::VPaused | SandboxState::Paused) =>
+            {
                 debug!(auto_resume = metadata.auto_resume, "sandbox is paused");
                 ProxyLookupResult::Paused {
                     auto_resume: metadata.auto_resume,
@@ -1106,7 +1108,11 @@ where
                 .update_state_if_state(
                     &sandbox_id,
                     SandboxState::Killing,
-                    &[SandboxState::Running, SandboxState::Paused],
+                    &[
+                        SandboxState::Running,
+                        SandboxState::VPaused,
+                        SandboxState::Paused,
+                    ],
                 )
                 .await
             {
@@ -1160,7 +1166,11 @@ where
                     _ => {
                         return Err(OrchestratorError::from(StoreError::StateConflict {
                             sandbox_id,
-                            expected_states: vec![SandboxState::Running, SandboxState::Paused],
+                            expected_states: vec![
+                                SandboxState::Running,
+                                SandboxState::VPaused,
+                                SandboxState::Paused,
+                            ],
                             actual_state,
                         }));
                     }
@@ -1188,7 +1198,11 @@ where
             .store
             .update_if_state(
                 &sandbox_id,
-                &[SandboxState::Running, SandboxState::Paused],
+                &[
+                    SandboxState::Running,
+                    SandboxState::VPaused,
+                    SandboxState::Paused,
+                ],
                 |metadata| {
                     if metadata.is_expired(cutoff) {
                         metadata.state = claimed_state;
@@ -1436,7 +1450,11 @@ where
                 ))
             })?;
         self.store
-            .update_state_if_state(&sandbox_id, SandboxState::Resuming, &[SandboxState::Paused])
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::Resuming,
+                &[SandboxState::VPaused],
+            )
             .await?;
         self.v_resume_sandbox_impl(sandbox_id, handle, NewTimeout::UseExisting)
             .await?;
@@ -1464,7 +1482,7 @@ where
                     self.join_concurrent_pause(sandbox_id).await?;
                     Ok(false)
                 }
-                SandboxState::Paused => Ok(false),
+                SandboxState::VPaused | SandboxState::Paused => Ok(false),
                 SandboxState::Killing => Err(OrchestratorError::SandboxNotFound(sandbox_id)),
                 _ => Err(OrchestratorError::InvalidSandboxState {
                     sandbox_id,
@@ -1497,8 +1515,7 @@ where
         let update = self
             .store
             .update_if_state(&sandbox_id, &[SandboxState::Pausing], |metadata| {
-                metadata.state = SandboxState::Paused;
-                metadata.paused_state = None;
+                metadata.state = SandboxState::VPaused;
             })
             .await;
         let metadata = match update {
@@ -1807,7 +1824,7 @@ where
                 // Already running — just update the timeout if requested and return.
                 return self.maybe_update_running_timeout(sandbox_id, timeout).await;
             }
-            SandboxState::Paused => {}
+            SandboxState::VPaused | SandboxState::Paused => {}
             state => {
                 return Err(OrchestratorError::InvalidSandboxState { sandbox_id, state });
             }
@@ -1824,7 +1841,11 @@ where
 
         match self
             .store
-            .update_state_if_state(&sandbox_id, SandboxState::Resuming, &[SandboxState::Paused])
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::Resuming,
+                &[SandboxState::VPaused, SandboxState::Paused],
+            )
             .await
         {
             Ok(_) => {}
@@ -1950,14 +1971,18 @@ where
     }
 
     /// A vResume step failed while the sandbox is still vPaused: restore the
-    /// Paused state and surface the failure as a resume operation error.
+    /// VPaused state and surface the failure as a resume operation error.
     async fn rollback_failed_v_resume(
         &self,
         sandbox_id: SandboxId,
         source: anyhow::Error,
     ) -> Result<OrchestratorError> {
         self.store
-            .update_state_if_state(&sandbox_id, SandboxState::Paused, &[SandboxState::Resuming])
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::VPaused,
+                &[SandboxState::Resuming],
+            )
             .await?;
         Ok(OrchestratorError::SandboxOperationFailed {
             sandbox_id,
@@ -1968,7 +1993,7 @@ where
 
     /// Committing Running failed after a successful vResume: drop the route,
     /// vPause the sandbox again (tearing it down if that fails), and restore
-    /// the Paused state so the store error can surface.
+    /// the VPaused state so the store error can surface.
     async fn rollback_failed_running_commit(
         &self,
         sandbox_id: SandboxId,
@@ -1988,7 +2013,11 @@ where
             return Err(error);
         }
         self.store
-            .update_state_if_state(&sandbox_id, SandboxState::Paused, &[SandboxState::Resuming])
+            .update_state_if_state(
+                &sandbox_id,
+                SandboxState::VPaused,
+                &[SandboxState::Resuming],
+            )
             .await?;
         Ok(())
     }
@@ -2432,7 +2461,7 @@ where
             .wait_for_transition(sandbox_id, SandboxState::Pausing)
             .await?;
         match m.state {
-            SandboxState::Paused => {
+            SandboxState::VPaused | SandboxState::Paused => {
                 debug!("concurrent pause succeeded");
                 Ok(())
             }
@@ -2471,7 +2500,7 @@ where
             .await?;
         match m.state {
             SandboxState::Running => self.maybe_update_running_timeout(sandbox_id, timeout).await,
-            SandboxState::Paused => {
+            SandboxState::VPaused | SandboxState::Paused => {
                 info!("concurrent resume failed; sandbox returned to paused state");
                 Err(OrchestratorError::InvalidSandboxState {
                     sandbox_id,
@@ -2502,7 +2531,7 @@ where
 
         for metadata in expired {
             let is_live = match metadata.state {
-                SandboxState::Running => true,
+                SandboxState::Running | SandboxState::VPaused => true,
                 SandboxState::Paused => self.sandboxes.read().await.contains_key(&metadata.id),
                 _ => false,
             };
@@ -2516,7 +2545,7 @@ where
             // Use the same operation lock as explicit deletion before claiming Killing.
             let deletion = self.deletion_progress(metadata.id).await;
             let mut progress = deletion.lock().await;
-            let result = if metadata.state == SandboxState::Paused
+            let result = if metadata.state == SandboxState::VPaused
                 && matches!(metadata.timeout_action, SandboxTimeoutAction::Pause)
             {
                 self.heavy_pause_v_paused_sandbox_inner(metadata.id)
@@ -3058,9 +3087,9 @@ where
                 .await?;
             let mut sandboxes = Vec::new();
             for metadata in candidates {
-                if metadata.state == SandboxState::Paused
-                    && !self.sandboxes.read().await.contains_key(&metadata.id)
-                {
+                // Heavy-paused sandboxes have no live VM: their persisted
+                // records are preserved as-is. Live vPaused ones fall through.
+                if metadata.state == SandboxState::Paused {
                     continue;
                 }
                 sandboxes.push(metadata);
@@ -3079,7 +3108,7 @@ where
             for metadata in sandboxes {
                 let sandbox_id = metadata.id;
                 match metadata.state {
-                    SandboxState::Paused => {
+                    SandboxState::VPaused => {
                         if let Err(err) = self.heavy_pause_v_paused_sandbox_inner(sandbox_id).await
                         {
                             last_failures.push(format!("{sandbox_id}: {err}"));
@@ -3095,6 +3124,8 @@ where
                             last_failures.push(format!("{sandbox_id}: {err}"));
                         }
                     }
+                    // Filtered above; kept only to keep the match exhaustive.
+                    SandboxState::Paused => {}
                     SandboxState::Creating
                     | SandboxState::Snapshotting
                     | SandboxState::Forking

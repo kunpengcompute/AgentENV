@@ -79,6 +79,11 @@ pub enum SandboxState {
     Snapshotting,
     Forking,
     Pausing,
+    /// Lightweight pause: the VM stays alive with its runtime handle attached
+    /// while vCPUs are stopped and guest memory is paged out in the
+    /// background. Contrasts with [`SandboxState::Paused`], whose runtime
+    /// handle is detached and whose paused state is persisted.
+    VPaused,
     Paused,
     Killing,
 }
@@ -92,6 +97,7 @@ impl Display for SandboxState {
             SandboxState::Snapshotting => "snapshotting",
             SandboxState::Forking => "forking",
             SandboxState::Pausing => "pausing",
+            SandboxState::VPaused => "vpaused",
             SandboxState::Paused => "paused",
             SandboxState::Killing => "killing",
         };

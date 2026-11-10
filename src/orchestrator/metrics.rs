@@ -85,7 +85,7 @@ pub(crate) struct SandboxContribution {
 
 impl SandboxContribution {
     pub(crate) fn new(state: SandboxState, resources: SandboxResources) -> Self {
-        let is_paused = matches!(state, SandboxState::Paused);
+        let is_paused = matches!(state, SandboxState::VPaused | SandboxState::Paused);
         let counts_as_running = matches!(
             state,
             SandboxState::Running

@@ -161,6 +161,10 @@ impl MetadataStore for InMemoryMetadataStore {
             }
 
             record.metadata.state = new_state;
+            debug_assert!(
+                new_state != SandboxState::VPaused || record.metadata.paused_state.is_none(),
+                "VPaused sandbox must not carry persisted paused state"
+            );
             let tx = record.state_tx.clone();
             (previous_state, tx)
         };
@@ -197,6 +201,11 @@ impl MetadataStore for InMemoryMetadataStore {
 
                 let previous = record.metadata.clone();
                 update(&mut record.metadata);
+                debug_assert!(
+                    record.metadata.state != SandboxState::VPaused
+                        || record.metadata.paused_state.is_none(),
+                    "VPaused sandbox must not carry persisted paused state"
+                );
                 let current = record.metadata.clone();
                 (previous, current, record.state_tx.clone())
             };

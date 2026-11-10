@@ -1647,7 +1647,7 @@ async fn v_pause_retains_live_handle_and_resumes_in_place() -> Result<()> {
         .get_sandbox(&created.id)
         .await?
         .expect("vPaused metadata");
-    assert_eq!(paused.state, SandboxState::Paused);
+    assert_eq!(paused.state, SandboxState::VPaused);
     assert!(paused.paused_state.is_none());
     assert!(orchestrator
         .sandboxes
@@ -1682,7 +1682,7 @@ async fn expired_v_pause_converts_to_heavy_pause() -> Result<()> {
     orchestrator.pause_sandbox(created.id).await?;
     orchestrator
         .store
-        .update_if_state(&created.id, &[SandboxState::Paused], |metadata| {
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
             metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
         })
         .await?;
@@ -1735,7 +1735,7 @@ async fn failed_v_resume_stays_paused_and_can_retry() -> Result<()> {
         .get_sandbox(&created.id)
         .await?
         .expect("paused metadata");
-    assert_eq!(paused.state, SandboxState::Paused);
+    assert_eq!(paused.state, SandboxState::VPaused);
     assert_proxy_paused(&orchestrator, &created.id).await?;
 
     orchestrator
