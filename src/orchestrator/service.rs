@@ -1253,11 +1253,27 @@ where
 
         if matches!(progress, DeleteProgress::Capture) {
             let mut volumes_frozen = false;
+            // A vPaused sandbox still holds its latest guest writes in live
+            // overlays: the in-guest fsfreeze cannot answer while the vCPUs
+            // are stopped, so resume first (a no-op for pageout-only pauses)
+            // and treat the capture like a Running sandbox's.
+            let resume_for_capture =
+                previous_state == SandboxState::VPaused && !volume_ids.is_empty();
             let capture_result: std::result::Result<(), SandboxCaptureError> = async {
-                if let Some(handle) = handle.as_ref() {
-                    if previous_state == SandboxState::Running && !volume_ids.is_empty() {
-                        handle.lock().await.freeze_and_snapshot_volumes().await?;
-                        volumes_frozen = true;
+                if !volume_ids.is_empty() {
+                    if let Some(handle) = handle.as_ref() {
+                        if resume_for_capture {
+                            handle
+                                .lock()
+                                .await
+                                .v_resume()
+                                .await
+                                .map_err(SandboxCaptureError::recoverable)?;
+                        }
+                        if previous_state == SandboxState::Running || resume_for_capture {
+                            handle.lock().await.freeze_and_snapshot_volumes().await?;
+                            volumes_frozen = true;
+                        }
                     }
                 }
                 self.publish_sandbox_volume_backings(sandbox_id, &volume_ids)
@@ -1266,13 +1282,32 @@ where
             }
             .await;
             if let Err(mut error) = capture_result {
-                if volumes_frozen && !error.is_terminal() && !optional_cache {
-                    if let Some(handle) = handle.as_ref() {
-                        if let Err(thaw_error) = handle.lock().await.thaw_volumes().await {
-                            error = SandboxCaptureError::terminal(anyhow::anyhow!(
-                                "delete failed: {error}; thaw failed: {thaw_error:#}"
-                            ));
+                if !error.is_terminal() && !optional_cache {
+                    // Roll the sandbox back to a consistent runtime state; a
+                    // failed rollback step escalates the error to terminal.
+                    let mut rollback_failure = None;
+                    if volumes_frozen {
+                        if let Some(handle) = handle.as_ref() {
+                            if let Err(thaw_error) = handle.lock().await.thaw_volumes().await {
+                                rollback_failure = Some(format!("thaw failed: {thaw_error:#}"));
+                            }
                         }
+                    }
+                    // The sandbox was resumed from vPause for the capture and
+                    // rolls back to VPaused: stop its vCPUs again so the live
+                    // runtime matches the restored state.
+                    if rollback_failure.is_none() && resume_for_capture {
+                        if let Some(handle) = handle.as_ref() {
+                            if let Err(pause_error) = handle.lock().await.v_pause().await {
+                                rollback_failure =
+                                    Some(format!("re-pause failed: {pause_error:#}"));
+                            }
+                        }
+                    }
+                    if let Some(rollback_failure) = rollback_failure {
+                        error = SandboxCaptureError::terminal(anyhow::anyhow!(
+                            "delete failed: {error}; {rollback_failure}"
+                        ));
                     }
                 }
                 // Builder caches are optional; still stop and release the worker on capture failure.

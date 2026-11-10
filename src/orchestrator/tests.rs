@@ -1671,6 +1671,118 @@ async fn v_pause_retains_live_handle_and_resumes_in_place() -> Result<()> {
     Ok(())
 }
 
+/// Records backend operation order across the shared mock behavior.
+fn record_operations(behavior: &MockBehavior) -> Arc<StdMutex<Vec<&'static str>>> {
+    let calls: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+    for (operation, name) in [
+        (MockOperation::VResume, "v_resume"),
+        (MockOperation::SnapshotVolumes, "freeze"),
+        (MockOperation::ThawVolumes, "thaw"),
+        (MockOperation::VPause, "v_pause"),
+    ] {
+        let calls = Arc::clone(&calls);
+        behavior.set_on_operation(
+            operation,
+            Arc::new(move || calls.lock().expect("call log").push(name)),
+        );
+    }
+    calls
+}
+
+fn create_request_with_volume(timeout_secs: u64) -> CreateSandboxRequest {
+    let mut request = create_request(Some(timeout_secs), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    request
+}
+
+#[tokio::test]
+async fn deleting_v_paused_sandbox_captures_latest_volume_writes() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request_with_volume(60))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    assert_eq!(*calls.lock().expect("call log"), vec!["v_pause"]);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    // The vCPUs must run again for the in-guest fsfreeze to answer, so the
+    // capture resumes before freezing and sealing the volumes.
+    assert_eq!(
+        *calls.lock().expect("call log"),
+        vec!["v_pause", "v_resume", "freeze"]
+    );
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_v_paused_sandbox_without_volumes_skips_capture() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert_eq!(*calls.lock().expect("call log"), vec!["v_pause"]);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_v_paused_delete_capture_restores_v_paused() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze failed".to_owned(),
+        },
+    );
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request_with_volume(60))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator
+        .delete_sandbox(created.id)
+        .await
+        .expect_err("capture failure must surface");
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox survives capture failure");
+    assert_eq!(paused.state, SandboxState::VPaused);
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    // The resumed sandbox must be paused again so the live runtime matches
+    // the restored VPaused state.
+    assert_eq!(
+        *calls.lock().expect("call log"),
+        vec!["v_pause", "v_resume", "freeze", "v_pause"]
+    );
+    assert_eq!(behavior.stop_calls(), 0);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn expired_v_pause_converts_to_heavy_pause() -> Result<()> {
     setup();
