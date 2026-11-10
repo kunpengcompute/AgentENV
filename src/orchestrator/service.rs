@@ -1469,9 +1469,18 @@ where
         }
     }
 
+    /// Converts a live vPaused sandbox into a persisted heavy pause.
+    ///
+    /// The conversion is internal: the sandbox never becomes externally
+    /// Running, its proxy route stays down, and no Resume event is
+    /// published. The vCPUs are resumed only so the in-guest fsfreeze can
+    /// answer during the heavy pause. `preclaimed` skips the VPaused→Pausing
+    /// claim when the caller (the auto-evict path) already performed it
+    /// together with the expiry recheck.
     async fn heavy_pause_v_paused_sandbox_inner(
         self: &Arc<Self>,
         sandbox_id: SandboxId,
+        preclaimed: bool,
     ) -> Result<()> {
         let handle = self
             .sandboxes
@@ -1484,16 +1493,26 @@ where
                     "live-vPaused sandbox {sandbox_id} has no runtime handle"
                 ))
             })?;
-        self.store
-            .update_state_if_state(
-                &sandbox_id,
-                SandboxState::Resuming,
-                &[SandboxState::VPaused],
-            )
-            .await?;
-        self.v_resume_sandbox_impl(sandbox_id, handle, NewTimeout::UseExisting)
-            .await?;
-        self.heavy_pause_sandbox_inner(sandbox_id).await
+        if !preclaimed {
+            self.store
+                .update_state_if_state(&sandbox_id, SandboxState::Pausing, &[SandboxState::VPaused])
+                .await?;
+        }
+        // Resume without the vResume side effects: no route, no Resume
+        // event, no Running commit. A failure here leaves the VM unusable.
+        if let Err(error) = handle.lock().await.v_resume().await {
+            let error = self
+                .teardown_failed_v_pause(
+                    sandbox_id,
+                    &handle,
+                    format!(
+                        "vPaused heavy-pause conversion could not resume the sandbox: {error:#}"
+                    ),
+                )
+                .await?;
+            return Err(error);
+        }
+        self.pause_sandbox_impl(sandbox_id).await
     }
 
     async fn v_pause_sandbox_inner(self: &Arc<Self>, sandbox_id: SandboxId) -> Result<()> {
@@ -2583,9 +2602,19 @@ where
             let result = if metadata.state == SandboxState::VPaused
                 && matches!(metadata.timeout_action, SandboxTimeoutAction::Pause)
             {
-                self.heavy_pause_v_paused_sandbox_inner(metadata.id)
+                // Claim atomically like the Running branch: the expiry
+                // recheck inside the claim stops the reaper from converting
+                // a sandbox whose timeout a concurrent resume just renewed.
+                match self
+                    .claim_expired_sandbox(metadata.id, eviction_cutoff, SandboxState::Pausing)
                     .await
-                    .map(|_| true)
+                {
+                    Ok(true) => self
+                        .heavy_pause_v_paused_sandbox_inner(metadata.id, true)
+                        .await
+                        .map(|_| true),
+                    other => other,
+                }
             } else {
                 match self
                     .claim_expired_sandbox(metadata.id, eviction_cutoff, claimed_state)
@@ -3144,7 +3173,9 @@ where
                 let sandbox_id = metadata.id;
                 match metadata.state {
                     SandboxState::VPaused => {
-                        if let Err(err) = self.heavy_pause_v_paused_sandbox_inner(sandbox_id).await
+                        if let Err(err) = self
+                            .heavy_pause_v_paused_sandbox_inner(sandbox_id, false)
+                            .await
                         {
                             last_failures.push(format!("{sandbox_id}: {err}"));
                         }

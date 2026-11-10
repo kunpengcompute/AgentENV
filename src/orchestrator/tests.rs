@@ -76,8 +76,15 @@ async fn make_orchestrator_with_factory(factory: MockBackendFactory) -> Arc<Test
 }
 
 fn make_v_pause_orchestrator(behavior: Arc<MockBehavior>) -> Arc<TestOrchestrator> {
+    make_v_pause_orchestrator_with_store(InMemoryMetadataStore::new(), behavior)
+}
+
+fn make_v_pause_orchestrator_with_store<S: MetadataStore + 'static>(
+    store: S,
+    behavior: Arc<MockBehavior>,
+) -> Arc<TestOrchestrator<S>> {
     let mut orchestrator = make_orchestrator_without_background_with_factory(
-        InMemoryMetadataStore::new(),
+        store,
         MockBackendFactory::with_behavior(behavior),
     );
     Arc::get_mut(&mut orchestrator).unwrap().v_pause_enabled = true;
@@ -1820,6 +1827,104 @@ async fn expired_v_pause_converts_to_heavy_pause() -> Result<()> {
         .await?;
     assert_eq!(resumed.state, SandboxState::Running);
     assert_proxy_ready(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn heavy_pause_conversion_is_internal() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let mut events = orchestrator.sandbox_event_tx.subscribe();
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let create_event = events.try_recv().expect("create event");
+    assert_eq!(create_event.event_type, SandboxLifecycleEventType::Create);
+
+    orchestrator.pause_sandbox(created.id).await?;
+    let pause_event = events.try_recv().expect("vPause event");
+    assert_eq!(pause_event.event_type, SandboxLifecycleEventType::Pause);
+
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+    orchestrator.evict_expired_sandboxes().await?;
+
+    // The conversion must not surface as an external resume: no Resume
+    // event and no externally Running window precedes the heavy pause.
+    let converted = events.try_recv().expect("conversion pause event");
+    assert_eq!(converted.event_type, SandboxLifecycleEventType::Pause);
+    assert_eq!(converted.sandbox_id, created.id);
+    assert!(
+        events.try_recv().is_err(),
+        "conversion must not publish further events"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewed_v_paused_sandbox_is_not_heavy_paused() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let control = Arc::new(ScriptedStoreControl::default());
+    let store = ScriptedStore::new(control.clone());
+    let orchestrator = make_v_pause_orchestrator_with_store(store, behavior);
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+
+    let gate = StoreListGate::new();
+    control.set_list_gate(gate.clone());
+    let eviction = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move { orchestrator.evict_expired_sandboxes().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.listed.wait())
+        .await
+        .expect("auto-eviction should capture the expired metadata snapshot");
+
+    // Renew the timeout after the reaper listed the sandbox: the atomic
+    // claim must recheck expiry instead of converting on the stale snapshot.
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() + Duration::from_secs(60));
+        })
+        .await?;
+
+    tokio::time::timeout(Duration::from_secs(5), gate.release.wait())
+        .await
+        .expect("auto-eviction release barrier should complete");
+    let evicted = tokio::time::timeout(Duration::from_secs(5), eviction)
+        .await
+        .expect("auto-eviction should finish after release")
+        .expect("auto-eviction task should not panic")?;
+    assert!(
+        evicted.is_empty(),
+        "a vPaused sandbox renewed after listing must not be converted"
+    );
+
+    let metadata = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain");
+    assert_eq!(metadata.state, SandboxState::VPaused);
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
     Ok(())
 }
 
