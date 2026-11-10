@@ -18,6 +18,12 @@
 # for the disk swapfile. Compressed pages are allocated on the writer's local
 # node by zsmalloc, so pageout workers already get node-local memory.
 #
+# Ownership: every device this script activates is recorded in a state file
+# (default /run/agentenv/zram-swap.state). zram-swap-teardown.sh only touches
+# recorded devices, so zram devices managed by the distribution stay intact.
+# Only fully idle devices (disksize = 0) are reused; an initialized-but-idle
+# device is treated as foreign and left alone.
+#
 # Usage:
 #   sudo bash scripts/zram-swap-setup.sh [--per-node N] [--size-mib M]
 #                                        [--algorithm lz4] [--priority P]
@@ -33,6 +39,11 @@ if [[ $EUID -ne 0 ]]; then
     echo "error: this script requires root (run with sudo)" >&2
     exit 1
 fi
+
+# Overridable roots so tests can drive the script against fake trees.
+SYSFS_ROOT="${AENV_SYSFS_ROOT:-/sys}"
+DEV_ROOT="${AENV_DEV_ROOT:-/dev}"
+STATE_FILE="${AENV_ZRAM_STATE_FILE:-/run/agentenv/zram-swap.state}"
 
 PER_NODE=4
 SIZE_MIB=8192
@@ -63,7 +74,11 @@ if ! [[ "$PER_NODE" =~ ^[1-9][0-9]*$ ]] || ! [[ "$SIZE_MIB" =~ ^[1-9][0-9]*$ ]];
     exit 1
 fi
 
-NODES=$(ls /sys/devices/system/node/ 2>/dev/null | grep -c '^node[0-9]*$')
+active_swap() {
+    swapon --show=NAME --noheadings 2>/dev/null || true
+}
+
+NODES=$(ls "$SYSFS_ROOT/devices/system/node/" 2>/dev/null | grep -c '^node[0-9]*$')
 if [[ "$NODES" -eq 0 ]]; then
     NODES=1
 fi
@@ -74,7 +89,7 @@ if [[ $WANT -gt $MAX_AREAS ]]; then
     echo "note: clamped to $MAX_AREAS devices (kernel MAX_SWAPFILES=32, one slot"
     echo "      reserved for the disk swapfile)"
 fi
-EXISTING=$(swapon --show=NAME --noheadings 2>/dev/null | wc -l)
+EXISTING=$(active_swap | wc -l)
 LIMIT=$((MAX_AREAS + 1))
 if [[ $((WANT + EXISTING)) -gt $LIMIT ]]; then
     WANT=$((LIMIT - EXISTING))
@@ -88,9 +103,9 @@ fi
 # ---------------------------------------------------------------------------
 # 1. Disable zswap
 # ---------------------------------------------------------------------------
-if [[ -w /sys/module/zswap/parameters/enabled ]]; then
+if [[ -w "$SYSFS_ROOT/module/zswap/parameters/enabled" ]]; then
     echo "zswap: disabling"
-    echo 0 > /sys/module/zswap/parameters/enabled
+    echo 0 > "$SYSFS_ROOT/module/zswap/parameters/enabled"
 fi
 ZSWAP_CMDLINE_NOTE=0
 if grep -qE '\bzswap\.enabled=1\b' /proc/cmdline 2>/dev/null; then
@@ -100,21 +115,44 @@ fi
 # ---------------------------------------------------------------------------
 # 2. Load the zram module with room for the devices
 # ---------------------------------------------------------------------------
-if [[ ! -d /sys/module/zram ]]; then
+if [[ ! -d "$SYSFS_ROOT/module/zram" ]]; then
     echo "zram: loading module (num_devices=$WANT)"
     modprobe zram num_devices="$WANT"
-elif [[ ! -e /sys/class/zram-control/hot_add ]]; then
+elif [[ ! -e "$SYSFS_ROOT/class/zram-control/hot_add" ]]; then
     echo "error: zram is loaded without zram-control; reboot with the module unloaded first" >&2
     exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Create and activate the devices
+# 3. Create and activate the devices, tracking ownership
 # ---------------------------------------------------------------------------
-# Reuses already-idle /dev/zram[0..] devices and hot-adds any extras needed.
-# An idle device can still be initialized (disksize left set by an aborted run
-# or a manual experiment); comp_algorithm/disksize then reject writes with
-# EBUSY, so reset such leftovers before configuring.
+# Devices still active from a previous run of this script stay owned; the
+# state file is rewritten after every activation so an aborted run leaves an
+# accurate record for teardown. Only fully idle devices (disksize = 0) are
+# reused; an initialized-but-idle device may belong to the distribution, so
+# it is skipped, never reset.
+
+declare -A owned=()
+if [[ -f "$STATE_FILE" ]]; then
+    while read -r dev; do
+        [[ -n "$dev" ]] || continue
+        if active_swap | grep -q "^$dev$"; then
+            owned["$dev"]=1
+        fi
+    done < "$STATE_FILE"
+fi
+
+write_state() {
+    local tmp="$STATE_FILE.tmp"
+    mkdir -p "$(dirname "$STATE_FILE")"
+    {
+        echo "# zram devices activated by zram-swap-setup.sh; teardown only touches these"
+        for dev in $(printf '%s\n' "${!owned[@]}" | sort); do
+            [[ -n "$dev" ]] && echo "$dev"
+        done
+    } > "$tmp"
+    mv "$tmp" "$STATE_FILE"
+}
 
 # zram sysfs writes fail with a bare "write error" while a device is not
 # resettable or is held open; name the file and the likely cause instead.
@@ -128,29 +166,32 @@ sys_write() {
 created=0
 index=0
 while [[ $created -lt $WANT ]]; do
-    dev="/dev/zram$index"
+    dev="$DEV_ROOT/zram$index"
     if [[ ! -e "$dev" ]]; then
-        new_index=$(cat /sys/class/zram-control/hot_add)
-        dev="/dev/zram$new_index"
+        new_index=$(cat "$SYSFS_ROOT/class/zram-control/hot_add")
+        dev="$DEV_ROOT/zram$new_index"
         index=$new_index
     fi
-    disk="${dev#/dev/}"
-    if [[ ! -e "/sys/block/$disk" ]]; then
+    disk="${dev#$DEV_ROOT/}"
+    if [[ ! -e "$SYSFS_ROOT/block/$disk" ]]; then
         index=$((index + 1))
         continue
     fi
-    if swapon --show=NAME --noheadings 2>/dev/null | grep -q "^$dev$"; then
+    if active_swap | grep -q "^$dev$"; then
         index=$((index + 1))
         continue
     fi
-    if [[ "$(cat "/sys/block/$disk/disksize")" -ne 0 ]]; then
-        echo "zram: resetting leftover-initialized $disk"
-        sys_write "/sys/block/$disk/reset" 1
+    if [[ "$(cat "$SYSFS_ROOT/block/$disk/disksize")" -ne 0 ]]; then
+        echo "note: skipping initialized-but-idle $disk (not ours to reset)"
+        index=$((index + 1))
+        continue
     fi
-    sys_write "/sys/block/$disk/comp_algorithm" "$ALGORITHM"
-    sys_write "/sys/block/$disk/disksize" "$((SIZE_MIB * 1024 * 1024))"
+    sys_write "$SYSFS_ROOT/block/$disk/comp_algorithm" "$ALGORITHM"
+    sys_write "$SYSFS_ROOT/block/$disk/disksize" "$((SIZE_MIB * 1024 * 1024))"
     mkswap "$dev" > /dev/null
     swapon -p "$PRIORITY" "$dev"
+    owned["$dev"]=1
+    write_state
     echo "zram: activated $dev ($SIZE_MIB MiB, $ALGORITHM, priority $PRIORITY)"
     created=$((created + 1))
     index=$((index + 1))
@@ -165,6 +206,7 @@ swapon --show
 echo
 total_mib=$((created * SIZE_MIB))
 echo "zram tier: ${created} x ${SIZE_MIB} MiB = ${total_mib} MiB compressed RAM on ${NODES} NUMA node(s)"
+echo "owned devices recorded in $STATE_FILE (teardown only touches those)"
 if [[ $ZSWAP_CMDLINE_NOTE -eq 1 ]]; then
     echo "warning: zswap.enabled=1 is on the kernel command line; it will re-enable"
     echo "         zswap on the next boot. Remove it from the bootloader config."

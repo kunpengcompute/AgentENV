@@ -595,7 +595,7 @@ make them through the TOML settings, not by editing the generated JSON.
 
 ## `[v_pause]`
 
-Lightweight in-process Pause for KVM sandboxes. Explicit Pause stops the vCPUs and queues `process_madvise(MADV_PAGEOUT)` on guest memory for a pool of background workers while retaining the Firecracker process; the Pause call itself returns once the vCPUs stop, and reclaim completes asynchronously (best-effort). With `stop_vcpus = false`, the vCPUs keep running and vPause only queues the pageout: the Pause call returns once pageout is queued, and reclaim is opportunistic — guest pages fault back in when the workload touches them. Resume is lazy, cancels any remaining pageout, and does not recreate the VM. Long-idle timeout and graceful shutdown first resume the VM, then use the persistent heavy-pause path. vPause is node-local and is not recovered after an abnormal server or host crash.
+Lightweight in-process Pause for KVM sandboxes. Explicit Pause stops the vCPUs and queues `process_madvise(MADV_PAGEOUT)` on guest memory for a pool of background workers while retaining the Firecracker process; the Pause call itself returns once the vCPUs stop, and reclaim completes asynchronously (best-effort). With `stop_vcpus = false`, the vCPUs keep running and vPause only queues the pageout: the Pause call returns once pageout is queued, and reclaim is opportunistic — guest pages fault back in when the workload touches them. Resume is lazy, cancels any remaining pageout, and does not recreate the VM. Long-idle timeout and graceful shutdown convert a vPaused sandbox into a persistent heavy pause internally: the vCPUs are resumed only for the in-guest volume freeze, without an externally visible resume. vPause is node-local and is not recovered after an abnormal server or host crash.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -607,8 +607,10 @@ Lightweight in-process Pause for KVM sandboxes. Explicit Pause stops the vCPUs a
 vPause relies on host swap, provisioned and sized by the operator; without
 active swap, Pause stops the vCPUs but frees no host memory.
 `scripts/zram-swap-setup.sh` configures a multi-device zram swap tier suited
-to vPause's concurrent pageout traffic (teardown:
-`scripts/zram-swap-teardown.sh`).
+to vPause's concurrent pageout traffic; it records the devices it activates
+in `/run/agentenv/zram-swap.state`, and `scripts/zram-swap-teardown.sh`
+touches only those recorded devices, leaving distribution-managed zram
+devices intact (pass `--all` to tear down every zram device anyway).
 
 ## `[memory_snapshot]`
 
