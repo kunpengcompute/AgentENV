@@ -18,9 +18,12 @@
 //! race the resumed guest (safe: MADV_PAGEOUT on a running process is
 //! ordinary kernel reclaim — wasteful, never corrupting). Only the snapshot
 //! path drains the in-flight chunk, which is bounded by `pageout_chunk_mib`.
+//! A chunk that fails to advise (a transient reclaim error, or a zero-progress
+//! return) is skipped so one bad range never abandons the rest of the guest's
+//! pageout; only a vanished target or an invalid region list ends the job.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -60,19 +63,24 @@ pub(crate) struct PageoutControl {
     /// Id of the newest submitted job; older jobs still queued or running are
     /// dropped once their id no longer matches.
     current_job: AtomicU64,
-    /// Id of the job whose chunk is executing on a worker; 0 when idle.
-    in_flight: AtomicU64,
-    /// Whether a job is queued or running. Feeds cancellation accounting
-    /// only, so approximate under submit/cancel races.
-    pending: AtomicBool,
+    /// Chunks currently executing on workers, across every job of this
+    /// sandbox. `cancel_and_drain` waits for this to reach zero, so it is
+    /// incremented before a worker checks staleness and decremented on every
+    /// exit path — no gap where a chunk executes unobserved, and no way for
+    /// an older job to clear a newer job's marker.
+    executing: AtomicUsize,
+    /// Jobs queued or executing. Reaches zero only at terminal points —
+    /// completed, fatally failed, or dropped as superseded — so cancel
+    /// never decrements it and can never clear a successor's accounting.
+    pending: AtomicUsize,
 }
 
 impl PageoutControl {
     pub(crate) fn new() -> Self {
         Self {
             current_job: AtomicU64::new(0),
-            in_flight: AtomicU64::new(0),
-            pending: AtomicBool::new(false),
+            executing: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
         }
     }
 
@@ -85,7 +93,7 @@ impl PageoutControl {
         regions: Vec<GuestRegionUffdMapping>,
     ) {
         let job_id = control.current_job.fetch_add(1, Ordering::SeqCst) + 1;
-        control.pending.store(true, Ordering::SeqCst);
+        control.pending.fetch_add(1, Ordering::SeqCst);
         PAGEOUT_QUEUE.enqueue(PageoutJob {
             id: job_id,
             sandbox_id,
@@ -101,18 +109,18 @@ impl PageoutControl {
     /// and safe from any context, including `Drop`.
     pub(crate) fn cancel(&self) {
         self.current_job.fetch_add(1, Ordering::SeqCst);
-        if self.pending.swap(false, Ordering::SeqCst) {
-            metrics::counter!("agentenv_v_pause_pageout_cancellations_total").increment(1);
-        }
+        // Counts cancel requests; whether a job was still queued at this
+        // instant is a race the counter does not try to settle.
+        metrics::counter!("agentenv_v_pause_pageout_cancellations_total").increment(1);
     }
 
-    /// Cancels, then waits for an in-flight chunk to finish. Only the
-    /// snapshot path needs the wait; see the module docs for why resume and
-    /// teardown cancel without one.
+    /// Cancels, then waits for in-flight chunks to finish. Only the snapshot
+    /// path needs the wait; see the module docs for why resume and teardown
+    /// cancel without one.
     pub(crate) async fn cancel_and_drain(&self) {
         self.cancel();
         let deadline = Instant::now() + DRAIN_TIMEOUT;
-        while self.in_flight.load(Ordering::SeqCst) != 0 {
+        while self.executing.load(Ordering::SeqCst) != 0 {
             if Instant::now() >= deadline {
                 warn!(
                     "vPause pageout drain timed out; an in-flight chunk may still race this operation (safe, only wasteful)"
@@ -134,22 +142,15 @@ impl PageoutControl {
     pub(crate) async fn wait_until_settled(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if !self.pending.load(Ordering::SeqCst) && self.in_flight.load(Ordering::SeqCst) == 0 {
+            if self.pending.load(Ordering::SeqCst) == 0
+                && self.executing.load(Ordering::SeqCst) == 0
+            {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 anyhow::bail!("vPause pageout did not settle within {timeout:?}");
             }
             tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
-        }
-    }
-
-    /// Marks the sandbox job-free if `job_id` is still the newest job; a
-    /// superseded or cancelled job must not clear the successor's pending
-    /// flag.
-    fn note_finished(&self, job_id: u64) {
-        if self.is_current(job_id) {
-            self.pending.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -183,17 +184,49 @@ struct PageoutCursor {
     region_advised: usize,
 }
 
+/// What one `pageout_chunk` turn achieved.
+#[derive(Debug, Default)]
+struct ChunkOutcome {
+    /// Bytes successfully advised to the kernel this turn.
+    advised: u64,
+    /// Bytes skipped because their `process_madvise` call failed or made no
+    /// progress: reclaim continues with the rest of the guest's memory.
+    skipped: u64,
+    /// Whether the cursor reached the end of the region list.
+    complete: bool,
+}
+
+/// How a failed `process_madvise` call affects the chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdviseFault {
+    /// The target process is gone; the whole job is pointless.
+    Fatal,
+    /// Interrupted; the same chunk is worth one more attempt.
+    Retry,
+    /// Transient reclaim trouble; skip the chunk and keep going.
+    Skip,
+}
+
+fn classify_advise_failure(errno: i32) -> AdviseFault {
+    match errno {
+        libc::ESRCH => AdviseFault::Fatal,
+        libc::EINTR => AdviseFault::Retry,
+        _ => AdviseFault::Skip,
+    }
+}
+
 /// Advises at most `max_bytes` of `regions` starting at `cursor`, advancing
-/// the cursor past everything successfully advised. Returns the bytes advised
-/// and whether the cursor reached the end of the region list.
+/// the cursor past everything successfully advised or skipped. Returns the
+/// bytes advised and skipped, and whether the cursor reached the end of the
+/// region list; only a vanished target or an invalid region list errors.
 fn pageout_chunk(
     pidfd: RawFd,
     regions: &[GuestRegionUffdMapping],
     cursor: &mut PageoutCursor,
     max_bytes: usize,
-) -> Result<(u64, bool)> {
-    let mut advised: u64 = 0;
-    while cursor.region_idx < regions.len() && (advised as usize) < max_bytes {
+) -> Result<ChunkOutcome> {
+    let mut outcome = ChunkOutcome::default();
+    while cursor.region_idx < regions.len() && (outcome.advised as usize) < max_bytes {
         let region = &regions[cursor.region_idx];
         ensure!(
             region.page_size == PAGEOUT_PAGE_SIZE as i32,
@@ -216,44 +249,68 @@ fn pageout_chunk(
         debug_assert!(cursor.region_advised < len);
 
         let chunk = (len - cursor.region_advised)
-            .min(max_bytes - advised as usize)
+            .min(max_bytes - outcome.advised as usize)
             .min(MAX_ADVISE_CHUNK);
         let iovec = libc::iovec {
             iov_base: (base + cursor.region_advised) as *mut libc::c_void,
             iov_len: chunk,
         };
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_process_madvise,
-                pidfd,
-                &iovec,
-                1usize,
-                libc::MADV_PAGEOUT,
-                0u32,
-            )
-        };
-        if result < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!(
-                    "page out guest memory region at {:#x}",
-                    base + cursor.region_advised
-                )
-            });
+        // One interrupted call is worth an immediate retry; every other
+        // failure reports its errno below.
+        let mut result = advise_chunk(pidfd, &iovec);
+        if result < 0 && classify_advise_failure(last_errno()) == AdviseFault::Retry {
+            result = advise_chunk(pidfd, &iovec);
         }
-        ensure!(
-            result > 0,
-            "guest memory pageout made no progress at {:#x}",
-            base + cursor.region_advised
-        );
-        cursor.region_advised += result as usize;
-        advised += result as u64;
+        let advanced = if result < 0 {
+            let errno = last_errno();
+            if classify_advise_failure(errno) == AdviseFault::Fatal {
+                return Err(std::io::Error::from_raw_os_error(errno)).with_context(|| {
+                    format!(
+                        "page out guest memory region at {:#x}",
+                        base + cursor.region_advised
+                    )
+                });
+            }
+            // A transient failure skips the chunk: one bad range must not
+            // abandon the rest of the guest's pageout.
+            outcome.skipped += chunk as u64;
+            chunk
+        } else if result == 0 {
+            // The kernel reported success without advising anything; skip
+            // the chunk instead of looping over the same range.
+            outcome.skipped += chunk as u64;
+            chunk
+        } else {
+            outcome.advised += result as u64;
+            result as usize
+        };
+        cursor.region_advised += advanced;
         if cursor.region_advised == len {
             cursor.region_idx += 1;
             cursor.region_advised = 0;
         }
     }
-    let complete = cursor.region_idx >= regions.len();
-    Ok((advised, complete))
+    outcome.complete = cursor.region_idx >= regions.len();
+    Ok(outcome)
+}
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn advise_chunk(pidfd: RawFd, iovec: &libc::iovec) -> libc::c_long {
+    // SAFETY: `iovec` is valid for the duration of the call and the other
+    // arguments are the documented constants.
+    unsafe {
+        libc::syscall(
+            libc::SYS_process_madvise,
+            pidfd,
+            iovec,
+            1usize,
+            libc::MADV_PAGEOUT,
+            0u32,
+        )
+    }
 }
 
 /// Shared FIFO queue plus a fixed pool of worker threads. The queue lives for
@@ -324,10 +381,6 @@ fn worker_loop(queue: Arc<PageoutQueue>) {
         queue.depth.fetch_sub(1, Ordering::Relaxed);
         queue.publish_depth();
 
-        if !job.control.is_current(job.id) {
-            continue;
-        }
-
         let PageoutJob {
             id,
             ref sandbox_id,
@@ -338,22 +391,40 @@ fn worker_loop(queue: Arc<PageoutQueue>) {
             ref control,
         } = job;
 
-        control.in_flight.store(id, Ordering::SeqCst);
-        // Split borrows so the scoped-closure can advise through `cursor`
-        // while reading the immutable job fields.
-        let outcome = run_with_scoped_capabilities(&[CAP_SYS_NICE], || {
-            pageout_chunk(pidfd.as_raw_fd(), regions, cursor, chunk_bytes)
-        });
-        control.in_flight.store(0, Ordering::SeqCst);
+        // Mark the chunk as executing before checking staleness, so
+        // cancel_and_drain never observes an idle pool while a chunk is
+        // about to start; every exit path below decrements again.
+        control.executing.fetch_add(1, Ordering::SeqCst);
+        let outcome = if control.is_current(id) {
+            Some(
+                // Split borrows so the scoped-closure can advise through
+                // `cursor` while reading the immutable job fields.
+                run_with_scoped_capabilities(&[CAP_SYS_NICE], || {
+                    pageout_chunk(pidfd.as_raw_fd(), regions, cursor, chunk_bytes)
+                }),
+            )
+        } else {
+            None
+        };
+        control.executing.fetch_sub(1, Ordering::SeqCst);
 
         match outcome {
-            Ok((advised, complete)) => {
-                if advised > 0 {
+            Some(Ok(chunk)) => {
+                if chunk.advised > 0 {
                     metrics::counter!("agentenv_v_pause_pageout_advised_bytes_total")
-                        .increment(advised);
+                        .increment(chunk.advised);
                 }
-                if complete {
-                    control.note_finished(id);
+                if chunk.skipped > 0 {
+                    warn!(
+                        sandbox_id = %sandbox_id,
+                        skipped_bytes = chunk.skipped,
+                        "vPause pageout skipped unpageable guest memory chunks; reclaim continues"
+                    );
+                    metrics::counter!("agentenv_v_pause_pageout_skipped_bytes_total")
+                        .increment(chunk.skipped);
+                }
+                if chunk.complete {
+                    control.pending.fetch_sub(1, Ordering::SeqCst);
                     debug!(sandbox_id = %sandbox_id, "vPause guest memory pageout complete");
                     metrics::counter!("agentenv_v_pause_pageout_completions_total").increment(1);
                 } else if control.is_current(id) {
@@ -361,17 +432,22 @@ fn worker_loop(queue: Arc<PageoutQueue>) {
                     // sandboxes advance one chunk first.
                     queue.enqueue(job);
                 } else {
-                    control.note_finished(id);
+                    control.pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 warn!(
                     sandbox_id = %sandbox_id,
                     error = %error,
-                    "vPause pageout chunk failed; dropping remaining pageout"
+                    "vPause pageout chunk failed fatally; dropping remaining pageout"
                 );
-                control.note_finished(id);
+                control.pending.fetch_sub(1, Ordering::SeqCst);
                 metrics::counter!("agentenv_v_pause_pageout_failures_total").increment(1);
+            }
+            // Superseded while queued: this job is terminal, and its
+            // successor keeps its own pending accounting.
+            None => {
+                control.pending.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -413,15 +489,15 @@ mod tests {
         let pidfd = pidfd_for_current_process()?;
         let region = GuestRegionUffdMapping::new(base as i64, len as i64, 0, 4096);
         let mut cursor = PageoutCursor::default();
-        let (advised, complete) =
-            pageout_chunk(pidfd.as_raw_fd(), &[region], &mut cursor, usize::MAX)?;
+        let outcome = pageout_chunk(pidfd.as_raw_fd(), &[region], &mut cursor, usize::MAX)?;
         let preserved = touched
             .iter()
             .all(|&offset| unsafe { base.cast::<u8>().add(offset).read() } == 0x5a);
         unsafe { libc::munmap(base, len) };
         assert!(preserved);
-        assert_eq!(advised, len as u64);
-        assert!(complete);
+        assert_eq!(outcome.advised, len as u64);
+        assert_eq!(outcome.skipped, 0);
+        assert!(outcome.complete);
         Ok(())
     }
 
@@ -455,11 +531,10 @@ mod tests {
         let mut advised_total = 0u64;
         let mut calls = 0;
         loop {
-            let (advised, complete) =
-                pageout_chunk(pidfd.as_raw_fd(), &regions, &mut cursor, 1024 * 1024)?;
-            advised_total += advised;
+            let outcome = pageout_chunk(pidfd.as_raw_fd(), &regions, &mut cursor, 1024 * 1024)?;
+            advised_total += outcome.advised;
             calls += 1;
-            if complete {
+            if outcome.complete {
                 break;
             }
         }
@@ -473,6 +548,33 @@ mod tests {
     }
 
     #[test]
+    fn advise_failures_classify_by_errno() {
+        assert_eq!(classify_advise_failure(libc::ESRCH), AdviseFault::Fatal);
+        assert_eq!(classify_advise_failure(libc::EINTR), AdviseFault::Retry);
+        // Anything else — ENOMEM, EIO, EBADF from a bad descriptor — only
+        // costs its own chunk.
+        assert_eq!(classify_advise_failure(libc::ENOMEM), AdviseFault::Skip);
+        assert_eq!(classify_advise_failure(libc::EBADF), AdviseFault::Skip);
+    }
+
+    #[test]
+    fn pageout_chunk_skips_unpageable_chunks_and_finishes() {
+        // A bad pidfd makes every process_madvise fail with EBADF: the
+        // chunk must be skipped, not fatal, and the cursor must still walk
+        // the whole region list to completion.
+        let regions = [
+            GuestRegionUffdMapping::new(0x2000_0000, 8192, 0, 4096),
+            GuestRegionUffdMapping::new(0x2000_2000, 4096, 0, 4096),
+        ];
+        let mut cursor = PageoutCursor::default();
+        let outcome = pageout_chunk(-1, &regions, &mut cursor, usize::MAX).unwrap();
+        assert_eq!(outcome.advised, 0);
+        assert_eq!(outcome.skipped, 12288);
+        assert!(outcome.complete);
+        assert_eq!(cursor.region_idx, 2);
+    }
+
+    #[test]
     fn pageout_control_cancel_supersedes_jobs() {
         let control = PageoutControl::new();
         // Job ids start at 1; a cancel before any submit leaves nothing
@@ -481,5 +583,22 @@ mod tests {
         control.cancel();
         assert!(!control.is_current(1));
         assert!(!control.is_current(0));
+    }
+
+    #[tokio::test]
+    async fn pageout_control_settles_after_supersede() -> Result<()> {
+        // A job that is superseded before a worker picks it up is terminal
+        // at the dequeue; the pending counter must reach zero instead of
+        // sticking (the old boolean latched true in this race).
+        let control = Arc::new(PageoutControl::new());
+        let idle_fd: OwnedFd = std::fs::File::open("/dev/null")?.into();
+        PageoutControl::spawn_job(
+            Arc::clone(&control),
+            SandboxId::new(),
+            idle_fd,
+            vec![GuestRegionUffdMapping::new(0x2000_0000, 8192, 0, 4096)],
+        );
+        control.cancel();
+        control.wait_until_settled(Duration::from_secs(5)).await
     }
 }
