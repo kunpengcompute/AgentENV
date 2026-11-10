@@ -1791,6 +1791,89 @@ async fn failed_v_paused_delete_capture_restores_v_paused() -> Result<()> {
 }
 
 #[tokio::test]
+async fn v_pause_without_handle_releases_volume_reservations() -> anyhow::Result<()> {
+    use crate::snapshot::repository::backends::{PosixFsBackend, PosixFsBackendConfig};
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+
+    setup();
+    let temp = TempDir::new()?;
+    let backend = PosixFsBackend::new(PosixFsBackendConfig {
+        root: temp.path().join("repository"),
+        cache_root: Some(temp.path().join("cache")),
+        runtime_cache_root: Some(temp.path().join("runtime")),
+    })?;
+    let repository = backend.repository();
+    let volumes = Arc::new(
+        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
+            .await?,
+    );
+    let behavior = Arc::new(MockBehavior::new());
+    let (sandbox_event_tx, _sandbox_event_rx) =
+        tokio::sync::broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
+    let orchestrator: Arc<TestOrchestrator> = Arc::new(Orchestrator {
+        store: InMemoryMetadataStore::new(),
+        factory: MockBackendFactory::with_behavior(behavior),
+        persister: DisabledSandboxPersister,
+        sandboxes: RwLock::new(HashMap::new()),
+        template_build_ids: RwLock::new(HashSet::new()),
+        deletions: tokio::sync::Mutex::new(HashMap::new()),
+        proxy_routes: RwLock::new(ProxyRouteTable::default()),
+        next_proxy_route_version: AtomicU64::new(1),
+        counters: Default::default(),
+        sandbox_metrics: Mutex::new(SandboxMetrics::default()),
+        sandbox_event_tx,
+        default_sandbox_timeout: Duration::from_secs(15),
+        v_pause_enabled: true,
+        is_shutting_down: std::sync::atomic::AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        shutdown_outcome: tokio::sync::OnceCell::new(),
+        image_refs: test_runtime_image_refs(),
+        access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
+        volume_manager: Some(volumes.clone()),
+    });
+
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_vpause_orphan".to_owned(),
+        name: "vpause-orphan".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_image_config: None,
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+        deleting: false,
+    };
+    repository.create_volume(volume.clone()).await?;
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/data".to_owned(), volume.id.clone());
+        })
+        .await?;
+    let removed = orchestrator.sandboxes.write().await.remove(&sandbox.id);
+    assert!(removed.is_some(), "sandbox should have a runtime handle");
+
+    let err = orchestrator
+        .pause_sandbox(sandbox.id)
+        .await
+        .expect_err("v-pause should fail when the runtime handle is gone");
+    assert!(matches!(err, OrchestratorError::SandboxNotFound(_)));
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(
+        record.reserved_by_sandbox_id, None,
+        "handle-less vPause must release the volume reservation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn expired_v_pause_converts_to_heavy_pause() -> Result<()> {
     setup();
     let behavior = Arc::new(MockBehavior::new());

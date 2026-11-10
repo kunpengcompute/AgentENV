@@ -1551,6 +1551,15 @@ where
         let handle = self.sandboxes.read().await.get(&sandbox_id).cloned();
         let removed_route = self.proxy_routes.write().await.remove(&sandbox_id);
         let Some(handle) = handle else {
+            // The runtime is gone (e.g. after a restart): release the image
+            // refs and volume ownership like the heavy-pause path so the
+            // sandbox does not leak reservations, then surface the miss.
+            warn!("sandbox handle not found while v-pausing, finalizing volumes and removing from store");
+            self.release_image_refs(RuntimeImageOwner::StartingSandbox(sandbox_id))
+                .await;
+            if let Some(metadata) = self.store.get(&sandbox_id).await? {
+                self.finalize_terminal_volumes(&metadata).await;
+            }
             self.store.remove(&sandbox_id).await?;
             return Err(OrchestratorError::SandboxNotFound(sandbox_id));
         };
