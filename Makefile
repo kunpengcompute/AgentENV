@@ -125,6 +125,7 @@ test-unit:
 	bash scripts/tests/verify-capability-runner.sh
 	bash scripts/tests/verify-install-service.sh
 	bash scripts/tests/verify-install-buildctl.sh
+	bash scripts/tests/verify-zram-scripts.sh
 
 test-integration: test-agent-integration test-envd test-ublk
 

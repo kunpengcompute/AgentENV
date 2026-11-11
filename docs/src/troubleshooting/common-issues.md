@@ -1,5 +1,28 @@
 # Common Issues
 
+## Firecracker memcg shards are unavailable (`agentenv_cgroup_shard_attachable` is 0)
+
+**Symptom**: Startup logs `cgroup shard self-check failed` or every spawn
+warns `failed to move firecracker into its cgroup shard`; the
+`agentenv_cgroup_shard_attach_failures_total` counter climbs. Sandboxes keep
+running, but every Firecracker shares the root memcg, so one sandbox's memory
+reclaim churns the global lists for everyone.
+
+**Solution**: A cgroup v2 migration needs write access not only to the shard
+leaf's `cgroup.procs` but also to the common ancestor of the source and
+destination cgroups. Provide one of:
+
+1. `CAP_SYS_ADMIN` in the service unit (the installed unit sets this), or
+2. a delegated service cgroup: `Delegate=yes` on the unit lets the server
+   build the shard pool inside its own subtree when
+   `/sys/fs/cgroup/aenv` is not writable, or
+3. `server --setup-host` as root, which provisions `/sys/fs/cgroup/aenv`
+   for the runtime group (the CAP_SYS_ADMIN/Delegate route above is still
+   needed for the migration itself).
+
+The startup log line `using firecracker cgroup shard base` shows which base
+(`provisioned` or `delegated`) the pool chose.
+
 ## `/dev/kvm` is missing or inaccessible
 
 **Symptom**: The server cannot find or open `/dev/kvm`.
@@ -39,12 +62,14 @@ AENV_VIRTUALIZATION_MODE=pvm
 
 **Symptom**: Sandbox creation fails with network namespace or iptables errors.
 
-**Solution**: The server requires both `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` in
-its effective, permitted, and inheritable sets. The installed systemd unit
-configures these automatically. For a source checkout, use `make start-server`
-or `scripts/run-with-capabilities.sh <server-binary>`; do not run the whole
-server as root. Also verify that the runtime account belongs to the `kvm`
-group, can open `/dev/kvm`, and can open `/dev/ublk-control`.
+**Solution**: The server requires `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` in its
+effective, permitted, and inheritable sets; KVM vPause additionally requires
+`CAP_SYS_NICE`. The installed systemd unit configures these automatically. For
+a source checkout, use `make start-server` or
+`scripts/run-with-capabilities.sh <server-binary>`; do not run the whole server
+as root. Also verify that the runtime account belongs to the `kvm` group, can
+open `/dev/kvm`, and can open `/dev/ublk-control`. If vPause frees no host
+memory, check that swap is active with `swapon --show`.
 
 ## Sandbox namespaces are missing from `ip netns list`
 

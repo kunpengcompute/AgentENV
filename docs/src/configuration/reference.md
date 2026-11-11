@@ -48,6 +48,8 @@ Firecracker VM binary and boot configuration.
 | `work_dir` | string | `"$AENV_HOME/firecracker-work"` | Parent directory for per-sandbox Firecracker work directories. These dirs contain runtime sockets, symlinks, local logs, and writable OverlayBD upper layer data such as `overlaybd/upper.data` and `overlaybd/upper.index` |
 | `serial_dir` | string | `"$AENV_HOME/logs/serial"` | Directory for persistent Firecracker logs when enabled (per-sandbox subdirectories). Setting this path alone does not enable logging |
 | `log_level` | string | unset (disabled) | Optional Firecracker log level (`Error`, `Warning`, `Info`, `Debug`, `Trace`, case-insensitive). A non-empty value enables `firecracker.log` and stdout/stderr capture in each sandbox's log directory. Empty/unset discards stdout/stderr and creates no log files or per-sandbox log directories. Explicit Rust stdout/stderr destinations still enable the requested stream |
+| `cgroup_pool_size` | integer | `144` | Fixed count of shared cgroup shard leaves under `/sys/fs/cgroup/aenv`; all Firecracker processes spread across them round-robin, and nothing is created or removed at runtime. `0` disables per-sandbox memcg isolation. 144 = six shards per CCL on 24-CCL hosts |
+| `cgroup_cpuset_topology` | string | `ccl` | Hardware domain each pooled Firecracker cgroup shard is bound to via cpuset, written once at leaf-pool creation: `ccl` pins each shard's CPUs to one CCL (the kernel's cluster topology, the L3 domain on arm64 Kunpeng) and its memory allocations to the containing node, and applies only on arm64 hosts with cluster topology — elsewhere shards stay unbound; `numa` pins CPUs and memory allocations to one NUMA node; `none` leaves shards unbound and resets masks a previous run wrote. Detection or write failures degrade to unbound shards |
 
 ## `[kernel]`
 
@@ -590,6 +592,25 @@ The server regenerates the file at `global_config_path` on every startup, so
 these TOML settings always take effect automatically — any manual edits to the
 generated file are overwritten on the next startup. To keep customizations,
 make them through the TOML settings, not by editing the generated JSON.
+
+## `[v_pause]`
+
+Lightweight in-process Pause for KVM sandboxes. Explicit Pause stops the vCPUs and queues `process_madvise(MADV_PAGEOUT)` on guest memory for a pool of background workers while retaining the Firecracker process; the Pause call itself returns once the vCPUs stop, and reclaim completes asynchronously (best-effort). With `stop_vcpus = false`, the vCPUs keep running and vPause only queues the pageout: the Pause call returns once pageout is queued, and reclaim is opportunistic — guest pages fault back in when the workload touches them. Resume is lazy, cancels any remaining pageout, and does not recreate the VM. Long-idle timeout and graceful shutdown convert a vPaused sandbox into a persistent heavy pause internally: the vCPUs are resumed only for the in-guest volume freeze, without an externally visible resume. vPause is node-local and is not recovered after an abnormal server or host crash.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `enabled` | bool | `false` | Enable vPause for explicit Pause requests. PVM continues to use heavy-pause. Enabling requires `CAP_SYS_NICE`. |
+| `pageout_workers` | usize | `8` | Background worker threads shared by all vPaused sandboxes. Bounds the number of concurrent `process_madvise(MADV_PAGEOUT)` streams regardless of how many sandboxes pause at once. Values below 1 are clamped to 1. |
+| `pageout_chunk_mib` | usize | `64` | Guest-memory bytes (MiB) one worker may advise per chunk. Also the cancellation granularity: snapshot capture waits at most one chunk for an in-flight chunk to finish; resume and teardown cancel without waiting. Values below 1 are clamped to 1. |
+| `stop_vcpus` | bool | `true` | Stop (pause) the vCPUs during vPause. When `false`, the vCPUs keep running and vPause only queues guest-memory pageout, opportunistically reclaiming idle guest pages to host swap; timeout and graceful shutdown still stop the VM before capturing a persistent snapshot. |
+
+vPause relies on host swap, provisioned and sized by the operator; without
+active swap, Pause stops the vCPUs but frees no host memory.
+`scripts/zram-swap-setup.sh` configures a multi-device zram swap tier suited
+to vPause's concurrent pageout traffic; it records the devices it activates
+in `/run/agentenv/zram-swap.state`, and `scripts/zram-swap-teardown.sh`
+touches only those recorded devices, leaving distribution-managed zram
+devices intact (pass `--all` to tear down every zram device anyway).
 
 ## `[memory_snapshot]`
 

@@ -228,6 +228,17 @@ pub trait SandboxBackend: Send + 'static {
         artifact_root: Option<&Path>,
     ) -> SandboxCaptureResult<Arc<dyn PausedSandboxState>>;
 
+    /// Pause the VM in place and reclaim its guest memory without capturing state.
+    ///
+    /// Returns once the vCPUs stop (or once pageout is queued when
+    /// `[v_pause].stop_vcpus` keeps the vCPUs running); reclaiming guest memory
+    /// (pageout to host swap) is best-effort and continues in the background
+    /// afterward.
+    async fn v_pause(&mut self) -> Result<()>;
+
+    /// Resume a VM paused by [`Self::v_pause`].
+    async fn v_resume(&mut self) -> Result<()>;
+
     /// Resume a paused but not-yet-stopped sandbox from its snapshot.
     ///
     /// Idempotent: calling `resume` more than once must not return an error.

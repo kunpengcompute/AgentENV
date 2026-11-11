@@ -80,6 +80,7 @@ impl From<SandboxState> for models::SandboxState {
     fn from(state: SandboxState) -> Self {
         match state {
             SandboxState::Pausing
+            | SandboxState::VPaused
             | SandboxState::Paused
             | SandboxState::Snapshotting
             | SandboxState::Forking => Self::Paused,
@@ -1284,7 +1285,7 @@ impl Sandboxes<()> for ApiImpl {
                     sandbox_not_found(sandbox_id),
                 ));
             }
-            SandboxState::Pausing | SandboxState::Paused => {}
+            SandboxState::Pausing | SandboxState::VPaused | SandboxState::Paused => {}
         }
 
         // try to resume the sandbox

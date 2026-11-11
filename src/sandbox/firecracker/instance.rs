@@ -11,8 +11,8 @@ use firecracker_client::models::instance_action_info::ActionType;
 use firecracker_client::models::vm::State as VmState;
 use firecracker_client::models::{mmds_config::Version as MmdsVersion, MmdsConfig, PartialDrive};
 use firecracker_client::models::{
-    Balloon, BootSource, DirtyMemoryRanges, Drive, InstanceActionInfo, Logger,
-    MachineConfiguration, MemoryBackend, NetworkInterface, NetworkOverride, RateLimiter,
+    Balloon, BootSource, DirtyMemoryRanges, Drive, GuestRegionUffdMapping, InstanceActionInfo,
+    Logger, MachineConfiguration, MemoryBackend, NetworkInterface, NetworkOverride, RateLimiter,
     SnapshotCreateParams, SnapshotLoadParams, Vm,
 };
 use hyper::Method;
@@ -22,6 +22,7 @@ use serde_json::value::RawValue;
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, trace, warn};
 
+use super::cgroup;
 use super::mmds::MmdsMetadata;
 use super::socket::UnixSocketClient;
 use crate::privileges::{ScopedChild, ScopedSpawnSpec};
@@ -41,6 +42,12 @@ pub(crate) const SANDBOX_TAP_IFACE_NAME: &str = "tap0";
 /// first slot after the standard streams; the child only consumes descriptors
 /// it is told about, so replacing an inherited one here is safe.
 const NET_TAP_FD: RawFd = 3;
+
+/// `RLIMIT_NOFILE` (soft and hard) for the spawned Firecracker process:
+/// `resize_fdtable` pre-grows the kernel fd table to the soft limit, and 2048
+/// is the jailer default — far above what a microVM build opens, but small
+/// enough that the table costs pages instead of megabytes.
+const FIRECRACKER_NOFILE_LIMIT: u64 = 2048;
 
 /// Hands Firecracker the sandbox TAP queue as a pre-opened, pre-configured
 /// descriptor (an `fdp:` `host_dev_name` spec) instead of letting it open the
@@ -161,8 +168,20 @@ impl FirecrackerInstance {
         let stderr = open_log_stdio(stderr_path)?;
         self.stderr_path = stderr_path.map(Path::to_path_buf);
 
+        // Firecracker pre-grows its kernel fd table to the soft RLIMIT_NOFILE at
+        // startup (`resize_fdtable` dups stdin onto `limit - 1`), so with the
+        // server unit's `LimitNOFILE=1048576` every process start pays a
+        // multi-megabyte fd-table allocation that stalls in memory reclaim.
+        // glibc's posix_spawn has no rlimit attribute, and a pre_exec hook would
+        // force a fork+exec of the server; prlimit applies the capped limit and
+        // execs Firecracker in place, keeping the pid, process group, netns,
+        // and descriptor handoff unchanged.
         let spec = ScopedSpawnSpec {
             argv: vec![
+                CString::from(c"/usr/bin/prlimit"),
+                CString::new(format!("--nofile={FIRECRACKER_NOFILE_LIMIT}"))
+                    .expect("numeric literal is NUL-free"),
+                CString::from(c"--"),
                 path_to_cstring(&firecracker_binary)?,
                 CString::from(c"--api-sock"),
                 path_to_cstring(&self.socket_path)?,
@@ -193,6 +212,13 @@ impl FirecrackerInstance {
         if let Err(e) = fs::write(&oom_path, b"1000") {
             warn!(pid, oom_path, err = %e, "failed to set oom_score_adj for firecracker");
         }
+
+        // Moving the process into a shared cgroup shard charges its memory
+        // (guest RAM, page cache) to that shard alone, so the reclaim and
+        // writeback churn of pausing/resuming one sandbox lands on its shard
+        // mates instead of every co-located sandbox. The leaf outlives the
+        // process; nothing to undo here.
+        cgroup::attach(pid);
 
         self.process = Some(child);
         Ok(())
@@ -511,6 +537,29 @@ impl FirecrackerInstance {
             .request_no_content(Method::PATCH, "/vm", Some(&body))
             .await
             .context("Failed to resume microVM")
+    }
+
+    /// Captures the pidfd and guest memory regions the background pageout
+    /// pool (`super::pageout`) needs to advise `MADV_PAGEOUT` on this
+    /// instance's guest memory.
+    pub async fn guest_memory_pageout_targets(
+        &self,
+    ) -> Result<(OwnedFd, Vec<GuestRegionUffdMapping>)> {
+        let regions = self
+            .client
+            .request::<(), Vec<GuestRegionUffdMapping>>(
+                Method::GET,
+                "/vm/guest-memory-regions",
+                None,
+            )
+            .await
+            .context("Failed to get guest memory regions")?;
+        let pidfd = self
+            .process
+            .as_ref()
+            .context("firecracker process is not running")?
+            .pidfd()?;
+        Ok((pidfd, regions))
     }
 
     /// Creates a diff snapshot containing VM state only.

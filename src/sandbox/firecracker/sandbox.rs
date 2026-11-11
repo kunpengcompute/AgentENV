@@ -21,6 +21,7 @@ use super::overlaybd_snapshot::{
     build_mem_snapshot_image_config, convert_dirty_memory_to_overlaybd,
     restack_snapshot_overlaybd_device, restack_snapshot_overlaybd_rootfs,
 };
+use super::pageout::PageoutControl;
 use super::pool::{warm_stdio_paths, FirecrackerPool};
 use super::{FirecrackerInstance, SANDBOX_NET_IFACE_ID, SANDBOX_TAP_IFACE_NAME};
 use crate::sandbox::custom_extension::{
@@ -175,6 +176,16 @@ pub struct FirecrackerSandbox {
     work_dir: TempDir,
     fc_instance: FirecrackerInstance,
     runtime_policy: FirecrackerRuntimePolicy,
+    v_paused: bool,
+    /// The Firecracker VM is currently in the Paused state because of a
+    /// vPause or snapshot pause on this backend. Distinguishes the actual
+    /// vCPU stop from `v_paused`, which also covers pageout-only vPause
+    /// (`[v_pause].stop_vcpus = false`) where the VM keeps running.
+    /// Invariant: `vcpus_stopped` implies `v_paused`.
+    vcpus_stopped: bool,
+    /// Background pageout lifecycle for vPause: `v_pause` submits a job here,
+    /// resume/snapshot/teardown cancel it. The pool is process-global.
+    pageout: Arc<PageoutControl>,
     network_slot: Option<Slot>,
     current_network_policy: Option<SandboxNetworkPolicy>,
     /// Current custom extension params. Initialized from the launch config and
@@ -378,6 +389,54 @@ impl SandboxBackend for FirecrackerSandbox {
             Err(error) => return self.recover_capture_failure("pause", error).await,
         };
         Ok(Arc::new(FirecrackerPausedState::new(snapshot_config)))
+    }
+
+    async fn v_pause(&mut self) -> Result<()> {
+        if self.v_paused {
+            return Ok(());
+        }
+        // `[v_pause].stop_vcpus = false` keeps the vCPUs running: vPause then
+        // only queues the pageout below, opportunistically reclaiming idle
+        // guest pages while the workload continues.
+        if ConfigManager::global_config().v_pause.stop_vcpus {
+            self.fc_instance.pause().await?;
+            self.vcpus_stopped = true;
+        }
+        self.v_paused = true;
+        // Memory reclaim is best-effort on the background pageout pool: the
+        // workers drain guest memory to swap over time. Failing to even queue
+        // the job keeps the sandbox paused with resident memory.
+        match self.fc_instance.guest_memory_pageout_targets().await {
+            Ok((pidfd, regions)) => {
+                PageoutControl::spawn_job(Arc::clone(&self.pageout), self.id, pidfd, regions);
+            }
+            Err(error) => {
+                metrics::counter!("agentenv_v_pause_pageout_failures_total").increment(1);
+                warn!(
+                    sandbox_id = %self.id,
+                    error = %error,
+                    "failed to queue guest memory pageout; sandbox stays paused with resident memory"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn v_resume(&mut self) -> Result<()> {
+        if !self.v_paused {
+            return Ok(());
+        }
+        // Cancel without waiting: a chunk racing the resumed guest is wasted
+        // reclaim, never corruption (see pageout module docs); only the
+        // snapshot path drains.
+        self.pageout.cancel();
+        // Nothing to resume when the vCPUs kept running (pageout-only vPause).
+        if self.vcpus_stopped {
+            self.fc_instance.resume().await?;
+            self.vcpus_stopped = false;
+        }
+        self.v_paused = false;
+        Ok(())
     }
 
     async fn snapshot(&mut self) -> SandboxCaptureResult<CapturedSandboxSnapshot> {
@@ -1160,14 +1219,27 @@ impl FirecrackerSandbox {
         snapshot_dir: &Path,
     ) -> Result<(FirecrackerSnapshotConfig, SandboxSnapshotManifest)> {
         debug!(snapshot_dir = %snapshot_dir.display(), "pausing sandbox");
+        // The snapshot reads all guest memory; stop the background pageout
+        // first so the two do not push pages back and forth.
+        if self.v_paused {
+            self.pageout.cancel_and_drain().await;
+        }
         if self.has_writable_persistent_volumes() {
+            self.v_resume().await?;
             let envd = self
                 .envd_instance
                 .clone()
                 .context("cannot flush writable volumes because envd is not running")?;
             Self::sync_writable_volume_filesystems(envd).await?;
         }
-        self.fc_instance.pause().await?;
+        // The snapshot reads all guest memory, so the VM itself must be
+        // stopped — pageout-only vPause (`v_paused` with running vCPUs)
+        // included.
+        if !self.vcpus_stopped {
+            self.fc_instance.pause().await?;
+            self.vcpus_stopped = true;
+            self.v_paused = true;
+        }
 
         tokio::fs::create_dir_all(snapshot_dir)
             .await
@@ -1366,12 +1438,24 @@ impl FirecrackerSandbox {
         .context("convert dirty memory ranges to overlaybd layer")
     }
 
+    /// Waits until this sandbox's background vPause pageout settles
+    /// (completed, failed, or cancelled). Primarily for tests and
+    /// diagnostics; production flows rely on best-effort semantics or the
+    /// drain built into `v_resume`.
+    pub async fn wait_for_v_pause_pageout(&self, timeout: std::time::Duration) -> Result<()> {
+        self.pageout.wait_until_settled(timeout).await
+    }
+
     /// Resume a paused sandbox in-place.
     ///
     /// Use this when you want to keep the same sandbox instance.
-    pub async fn resume(&self) -> Result<()> {
+    pub async fn resume(&mut self) -> Result<()> {
         debug!("resuming paused sandbox in-place");
-        self.fc_instance.resume().await
+        self.pageout.cancel();
+        self.fc_instance.resume().await?;
+        self.vcpus_stopped = false;
+        self.v_paused = false;
+        Ok(())
     }
 
     /// Resume a new sandbox instance from snapshot config.
@@ -1395,6 +1479,11 @@ impl FirecrackerSandbox {
         if let Some(task) = prefetch.as_ref() {
             task.cancel();
         }
+        // The Firecracker process is going away; stop queueing new pageout
+        // chunks against it (an in-flight chunk observes the dead pidfd and
+        // drops the job).
+        self.pageout.cancel();
+
         let vm_stop = self
             .fc_instance
             .stop(self.runtime_policy.socket_timeout)
@@ -1485,6 +1574,10 @@ impl FirecrackerSandbox {
 
         debug!("firecracker sandbox stopped");
         Ok(())
+    }
+
+    pub fn firecracker_pid(&self) -> Result<i32> {
+        Ok(self.fc_instance.pid()?.as_raw())
     }
 
     pub(crate) fn host_interaction_ip(&self) -> Option<std::net::Ipv4Addr> {
@@ -1713,6 +1806,7 @@ fn relocate_warm_log(src: Option<&Path>, target: &Path) -> Result<()> {
 /// since proper delete (via the daemon) was not performed.
 impl Drop for FirecrackerSandbox {
     fn drop(&mut self) {
+        self.pageout.cancel();
         if let Some(envd) = self.envd_instance.as_ref() {
             envd.invalidate();
         }
@@ -1759,6 +1853,9 @@ impl FirecrackerSandbox {
             launch,
             work_dir,
             fc_instance,
+            v_paused: false,
+            vcpus_stopped: false,
+            pageout: Arc::new(PageoutControl::new()),
             network_slot: None,
             current_network_policy,
             current_custom_extension_params,

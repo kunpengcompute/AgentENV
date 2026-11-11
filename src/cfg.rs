@@ -130,6 +130,8 @@ pub struct AppConfig {
     #[config(nested)]
     pub memory_snapshot: MemorySnapshotConfig,
     #[config(nested)]
+    pub v_pause: VPauseConfig,
+    #[config(nested)]
     pub pool: PoolTomlConfig,
     #[config(nested)]
     pub p2p: P2pConfig,
@@ -157,6 +159,21 @@ pub struct PosixFsBackendConfig {
         parse_env = parse_required_path
     )]
     pub snapshot_store: PathBuf,
+}
+
+/// Hardware domain each pooled Firecracker cgroup shard is pinned to via
+/// cpuset. `ccl` (the default) pins a shard's CPUs to one kernel cluster -
+/// the CCL / L3 domain on arm64 Kunpeng - and its memory allocations to
+/// the NUMA node containing that cluster; on other architectures, or when
+/// the platform exposes no cluster topology, shards stay unbound. `numa`
+/// pins CPUs and memory allocations to one NUMA node; `none` leaves every
+/// shard unbound.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CpusetTopology {
+    None,
+    Numa,
+    Ccl,
 }
 
 #[derive(Debug, Clone, Config)]
@@ -194,6 +211,15 @@ pub struct FirecrackerConfig {
     /// to false when running an unpatched binary.
     #[config(default = true)]
     pub preopen_tap: bool,
+    /// Leaf cgroup count; all Firecracker processes are spread across them
+    /// round-robin. 144 is six shards per CCL on 24-CCL hosts (Kunpeng 950).
+    #[config(default = 144usize)]
+    pub cgroup_pool_size: usize,
+    /// Defaults to `ccl`: each pooled shard is bound to one CCL, falling
+    /// back to unbound shards on platforms without any; masks are written
+    /// once at leaf-pool creation. See [`CpusetTopology`].
+    #[config(default = "ccl")]
+    pub cgroup_cpuset_topology: CpusetTopology,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -534,6 +560,34 @@ pub enum OverlaybdCompressionAlgorithm {
 }
 
 #[derive(Debug, Config, Clone)]
+pub struct VPauseConfig {
+    #[config(env = "AENV_V_PAUSE_ENABLED", default = false)]
+    pub enabled: bool,
+    /// Background worker threads shared by all vPaused sandboxes. Each worker
+    /// advises one chunk of one sandbox per turn, so this bounds the number
+    /// of concurrent `process_madvise(MADV_PAGEOUT)` streams regardless of
+    /// how many sandboxes pause at once.
+    #[config(env = "AENV_V_PAUSE_PAGEOUT_WORKERS", default = 8usize)]
+    pub pageout_workers: usize,
+    /// Guest-memory bytes (MiB) one worker may advise per chunk. Also the
+    /// granularity of cancellation: snapshot capture waits at most one chunk.
+    #[config(env = "AENV_V_PAUSE_PAGEOUT_CHUNK_MIB", default = 64usize)]
+    pub pageout_chunk_mib: usize,
+    /// Stop (pause) the vCPUs during vPause. When false, the vCPUs keep
+    /// running and vPause only queues guest-memory pageout, opportunistically
+    /// reclaiming idle guest pages to host swap.
+    #[config(env = "AENV_V_PAUSE_STOP_VCPUS", default = true)]
+    pub stop_vcpus: bool,
+}
+
+impl VPauseConfig {
+    /// vPause only applies on KVM; PVM keeps the heavy-pause path.
+    pub fn effective(&self, mode: VirtualizationMode) -> bool {
+        self.enabled && matches!(mode, VirtualizationMode::Kvm)
+    }
+}
+
+#[derive(Debug, Config, Clone)]
 pub struct MemorySnapshotConfig {
     #[config(default = "$AENV_HOME/overlaybd/mem-overlaybd-global.json")]
     pub overlaybd_global_config_path: PathBuf,
@@ -750,6 +804,7 @@ impl_config_default!(
     OrchestratorConfig,
     P2pConfig,
     CustomExtensionConfig,
+    VPauseConfig,
 );
 
 impl AppConfig {
@@ -1518,6 +1573,32 @@ mod tests {
         std::fs::write(&path, "[memory_snapshot]\ncompression_enabled = true\n")?;
         let config = ConfigManager::new_from_path(&path)?;
         assert!(config.config().memory_snapshot.compression_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn v_pause_parses_when_enabled() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("v-pause.toml");
+        std::fs::write(&path, "[v_pause]\nenabled = true\n")?;
+        let config = ConfigManager::new_from_path(&path)?;
+        assert!(config.config().v_pause.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn v_pause_stop_vcpus_defaults_to_true_and_parses() -> Result<()> {
+        assert!(VPauseConfig::default().stop_vcpus);
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config = ConfigManager::new_from_path(&workspace.join("config/default.toml"))?;
+        assert!(config.config().v_pause.stop_vcpus);
+
+        let temp = tempdir()?;
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[v_pause]\nstop_vcpus = false\n")?;
+        let config = ConfigManager::new_from_path(&path)?;
+        assert!(!config.config().v_pause.stop_vcpus);
         Ok(())
     }
 

@@ -75,6 +75,22 @@ async fn make_orchestrator_with_factory(factory: MockBackendFactory) -> Arc<Test
     .expect("in-memory orchestrator should not fail to construct")
 }
 
+fn make_v_pause_orchestrator(behavior: Arc<MockBehavior>) -> Arc<TestOrchestrator> {
+    make_v_pause_orchestrator_with_store(InMemoryMetadataStore::new(), behavior)
+}
+
+fn make_v_pause_orchestrator_with_store<S: MetadataStore + 'static>(
+    store: S,
+    behavior: Arc<MockBehavior>,
+) -> Arc<TestOrchestrator<S>> {
+    let mut orchestrator = make_orchestrator_without_background_with_factory(
+        store,
+        MockBackendFactory::with_behavior(behavior),
+    );
+    Arc::get_mut(&mut orchestrator).unwrap().v_pause_enabled = true;
+    orchestrator
+}
+
 fn make_orchestrator_without_background<S: MetadataStore + 'static>(
     store: S,
 ) -> Arc<TestOrchestrator<S>> {
@@ -119,6 +135,7 @@ fn make_orchestrator_without_background_with_factory_and_persister<
         sandbox_metrics: Mutex::new(SandboxMetrics::default()),
         sandbox_event_tx,
         default_sandbox_timeout: Duration::from_secs(15),
+        v_pause_enabled: false,
         is_shutting_down: std::sync::atomic::AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
         shutdown_outcome: tokio::sync::OnceCell::new(),
@@ -1620,6 +1637,465 @@ async fn pause_resume_transitions_and_is_idempotent() -> Result<()> {
     assert_proxy_not_found(&orchestrator, &sandbox_id).await?;
     assert_metrics_values(&orchestrator, 1, 0, 0, 0, 0, 0).await;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn v_pause_retains_live_handle_and_resumes_in_place() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    orchestrator.pause_sandbox(created.id).await?;
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("vPaused metadata");
+    assert_eq!(paused.state, SandboxState::VPaused);
+    assert!(paused.paused_state.is_none());
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    assert_eq!(behavior.stop_calls(), 0);
+    assert_proxy_paused(&orchestrator, &created.id).await?;
+
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    assert_eq!(behavior.stop_calls(), 0);
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+/// Records backend operation order across the shared mock behavior.
+fn record_operations(behavior: &MockBehavior) -> Arc<StdMutex<Vec<&'static str>>> {
+    let calls: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+    for (operation, name) in [
+        (MockOperation::VResume, "v_resume"),
+        (MockOperation::SnapshotVolumes, "freeze"),
+        (MockOperation::ThawVolumes, "thaw"),
+        (MockOperation::VPause, "v_pause"),
+    ] {
+        let calls = Arc::clone(&calls);
+        behavior.set_on_operation(
+            operation,
+            Arc::new(move || calls.lock().expect("call log").push(name)),
+        );
+    }
+    calls
+}
+
+fn create_request_with_volume(timeout_secs: u64) -> CreateSandboxRequest {
+    let mut request = create_request(Some(timeout_secs), &[]);
+    request
+        .volume_mounts
+        .insert("/data".to_owned(), "volume".to_owned());
+    request
+}
+
+#[tokio::test]
+async fn deleting_v_paused_sandbox_captures_latest_volume_writes() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request_with_volume(60))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    assert_eq!(*calls.lock().expect("call log"), vec!["v_pause"]);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    // The vCPUs must run again for the in-guest fsfreeze to answer, so the
+    // capture resumes before freezing and sealing the volumes.
+    assert_eq!(
+        *calls.lock().expect("call log"),
+        vec!["v_pause", "v_resume", "freeze"]
+    );
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_v_paused_sandbox_without_volumes_skips_capture() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert_eq!(*calls.lock().expect("call log"), vec!["v_pause"]);
+    assert_eq!(behavior.stop_calls(), 1);
+    assert!(orchestrator.get_sandbox(&created.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_v_paused_delete_capture_restores_v_paused() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::SnapshotVolumes,
+        MockAction::Fail {
+            message: "freeze failed".to_owned(),
+        },
+    );
+    let calls = record_operations(&behavior);
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request_with_volume(60))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator
+        .delete_sandbox(created.id)
+        .await
+        .expect_err("capture failure must surface");
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox survives capture failure");
+    assert_eq!(paused.state, SandboxState::VPaused);
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    // The resumed sandbox must be paused again so the live runtime matches
+    // the restored VPaused state.
+    assert_eq!(
+        *calls.lock().expect("call log"),
+        vec!["v_pause", "v_resume", "freeze", "v_pause"]
+    );
+    assert_eq!(behavior.stop_calls(), 0);
+
+    orchestrator.delete_sandbox(created.id).await?;
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn v_pause_without_handle_releases_volume_reservations() -> anyhow::Result<()> {
+    use crate::snapshot::repository::backends::{PosixFsBackend, PosixFsBackendConfig};
+    use crate::volume::{VolumeMode, VolumeRecord, VolumeStatus};
+
+    setup();
+    let temp = TempDir::new()?;
+    let backend = PosixFsBackend::new(PosixFsBackendConfig {
+        root: temp.path().join("repository"),
+        cache_root: Some(temp.path().join("cache")),
+        runtime_cache_root: Some(temp.path().join("runtime")),
+    })?;
+    let repository = backend.repository();
+    let volumes = Arc::new(
+        VolumeManager::open_with_repository(temp.path().join("volumes"), repository.clone())
+            .await?,
+    );
+    let behavior = Arc::new(MockBehavior::new());
+    let (sandbox_event_tx, _sandbox_event_rx) =
+        tokio::sync::broadcast::channel(SANDBOX_EVENT_CHANNEL_CAPACITY);
+    let orchestrator: Arc<TestOrchestrator> = Arc::new(Orchestrator {
+        store: InMemoryMetadataStore::new(),
+        factory: MockBackendFactory::with_behavior(behavior),
+        persister: DisabledSandboxPersister,
+        sandboxes: RwLock::new(HashMap::new()),
+        template_build_ids: RwLock::new(HashSet::new()),
+        deletions: tokio::sync::Mutex::new(HashMap::new()),
+        proxy_routes: RwLock::new(ProxyRouteTable::default()),
+        next_proxy_route_version: AtomicU64::new(1),
+        counters: Default::default(),
+        sandbox_metrics: Mutex::new(SandboxMetrics::default()),
+        sandbox_event_tx,
+        default_sandbox_timeout: Duration::from_secs(15),
+        v_pause_enabled: true,
+        is_shutting_down: std::sync::atomic::AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        shutdown_outcome: tokio::sync::OnceCell::new(),
+        image_refs: test_runtime_image_refs(),
+        access_tokens: SandboxAccessTokenGenerator::new("orchestrator-test-seed").unwrap(),
+        volume_manager: Some(volumes.clone()),
+    });
+
+    let sandbox = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let volume = VolumeRecord {
+        id: "vol_vpause_orphan".to_owned(),
+        name: "vpause-orphan".to_owned(),
+        mode: VolumeMode::Exclusive,
+        size_mb: 1024,
+        status: VolumeStatus::Ready,
+        reserved_by_sandbox_id: Some(sandbox.id.to_string()),
+        backing_image_config: None,
+        backing_layers: Vec::new(),
+        read_only_mounts: Vec::new(),
+        deleting: false,
+    };
+    repository.create_volume(volume.clone()).await?;
+    orchestrator
+        .store
+        .update_if_state(&sandbox.id, &[SandboxState::Running], |metadata| {
+            metadata
+                .volume_mounts
+                .insert("/data".to_owned(), volume.id.clone());
+        })
+        .await?;
+    let removed = orchestrator.sandboxes.write().await.remove(&sandbox.id);
+    assert!(removed.is_some(), "sandbox should have a runtime handle");
+
+    let err = orchestrator
+        .pause_sandbox(sandbox.id)
+        .await
+        .expect_err("v-pause should fail when the runtime handle is gone");
+    assert!(matches!(err, OrchestratorError::SandboxNotFound(_)));
+    assert!(orchestrator.get_sandbox(&sandbox.id).await?.is_none());
+    let record = volumes.get(&volume.id).await?;
+    assert_eq!(
+        record.reserved_by_sandbox_id, None,
+        "handle-less vPause must release the volume reservation"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_v_pause_converts_to_heavy_pause() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+
+    orchestrator.evict_expired_sandboxes().await?;
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("heavy-paused metadata");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.paused_state.is_some());
+    assert!(!orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    assert_eq!(behavior.stop_calls(), 1);
+
+    // The proxy route was removed during vPause, so the heavy-pause conversion
+    // had to rebuild it from the sandbox handle; resuming must serve it.
+    let resumed = orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_eq!(resumed.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn heavy_pause_conversion_is_internal() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let mut events = orchestrator.sandbox_event_tx.subscribe();
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    let create_event = events.try_recv().expect("create event");
+    assert_eq!(create_event.event_type, SandboxLifecycleEventType::Create);
+
+    orchestrator.pause_sandbox(created.id).await?;
+    let pause_event = events.try_recv().expect("vPause event");
+    assert_eq!(pause_event.event_type, SandboxLifecycleEventType::Pause);
+
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+    orchestrator.evict_expired_sandboxes().await?;
+
+    // The conversion must not surface as an external resume: no Resume
+    // event and no externally Running window precedes the heavy pause.
+    let converted = events.try_recv().expect("conversion pause event");
+    assert_eq!(converted.event_type, SandboxLifecycleEventType::Pause);
+    assert_eq!(converted.sandbox_id, created.id);
+    assert!(
+        events.try_recv().is_err(),
+        "conversion must not publish further events"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewed_v_paused_sandbox_is_not_heavy_paused() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let control = Arc::new(ScriptedStoreControl::default());
+    let store = ScriptedStore::new(control.clone());
+    let orchestrator = make_v_pause_orchestrator_with_store(store, behavior);
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() - Duration::from_secs(1));
+        })
+        .await?;
+
+    let gate = StoreListGate::new();
+    control.set_list_gate(gate.clone());
+    let eviction = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move { orchestrator.evict_expired_sandboxes().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.listed.wait())
+        .await
+        .expect("auto-eviction should capture the expired metadata snapshot");
+
+    // Renew the timeout after the reaper listed the sandbox: the atomic
+    // claim must recheck expiry instead of converting on the stale snapshot.
+    orchestrator
+        .store
+        .update_if_state(&created.id, &[SandboxState::VPaused], |metadata| {
+            metadata.expires_at = Some(SystemTime::now() + Duration::from_secs(60));
+        })
+        .await?;
+
+    tokio::time::timeout(Duration::from_secs(5), gate.release.wait())
+        .await
+        .expect("auto-eviction release barrier should complete");
+    let evicted = tokio::time::timeout(Duration::from_secs(5), eviction)
+        .await
+        .expect("auto-eviction should finish after release")
+        .expect("auto-eviction task should not panic")?;
+    assert!(
+        evicted.is_empty(),
+        "a vPaused sandbox renewed after listing must not be converted"
+    );
+
+    let metadata = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("sandbox metadata should remain");
+    assert_eq!(metadata.state, SandboxState::VPaused);
+    assert!(orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_v_resume_stays_paused_and_can_retry() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::VResume,
+        MockAction::Fail {
+            message: "resume failed".to_string(),
+        },
+    );
+    let orchestrator = make_v_pause_orchestrator(behavior);
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await
+        .expect_err("vResume should fail");
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("paused metadata");
+    assert_eq!(paused.state, SandboxState::VPaused);
+    assert_proxy_paused(&orchestrator, &created.id).await?;
+
+    orchestrator
+        .resume_sandbox(created.id, NewTimeout::UseExisting)
+        .await?;
+    assert_proxy_ready(&orchestrator, &created.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_converts_v_pause_to_heavy_pause() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    let orchestrator = make_v_pause_orchestrator(Arc::clone(&behavior));
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+    orchestrator.pause_sandbox(created.id).await?;
+
+    orchestrator.shutdown().await?;
+    let paused = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("heavy-paused metadata");
+    assert_eq!(paused.state, SandboxState::Paused);
+    assert!(paused.paused_state.is_some());
+    assert!(!orchestrator
+        .sandboxes
+        .read()
+        .await
+        .contains_key(&created.id));
+    assert_eq!(behavior.stop_calls(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_v_pause_restores_running_route() -> Result<()> {
+    setup();
+    let behavior = Arc::new(MockBehavior::new());
+    behavior.push_action(
+        MockOperation::VPause,
+        MockAction::Fail {
+            message: "pageout failed".to_string(),
+        },
+    );
+    let orchestrator = make_v_pause_orchestrator(behavior);
+    let created = orchestrator
+        .create_sandbox(create_request(Some(60), &[]))
+        .await?;
+
+    orchestrator
+        .pause_sandbox(created.id)
+        .await
+        .expect_err("vPause should fail");
+    let running = orchestrator
+        .get_sandbox(&created.id)
+        .await?
+        .expect("running metadata");
+    assert_eq!(running.state, SandboxState::Running);
+    assert_proxy_ready(&orchestrator, &created.id).await?;
     Ok(())
 }
 
