@@ -28,11 +28,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use firecracker_client::models::GuestRegionUffdMapping;
 use tracing::{debug, warn};
 
-use crate::privileges::{run_with_scoped_capabilities, CAP_SYS_NICE};
+use crate::privileges::CAP_SYS_NICE;
 use crate::types::SandboxId;
 
 /// `process_madvise(MADV_PAGEOUT)` needs 4 KiB-aligned host ranges, matching
@@ -397,11 +397,16 @@ fn worker_loop(queue: Arc<PageoutQueue>) {
         control.executing.fetch_add(1, Ordering::SeqCst);
         let outcome = if control.is_current(id) {
             Some(
-                // Split borrows so the scoped-closure can advise through
-                // `cursor` while reading the immutable job fields.
-                run_with_scoped_capabilities(&[CAP_SYS_NICE], || {
+                // Linux capabilities are thread-scoped and this long-lived
+                // worker never execs a child, so scope them directly here
+                // instead of paying for a fresh thread per chunk. A panic
+                // becomes a failed job, never a dead worker.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    linux_cap::configure_current_process_capabilities(&[CAP_SYS_NICE])
+                        .context("scope pageout worker capabilities")?;
                     pageout_chunk(pidfd.as_raw_fd(), regions, cursor, chunk_bytes)
-                }),
+                }))
+                .unwrap_or_else(|panic| Err(anyhow!("pageout chunk panicked: {panic:?}"))),
             )
         } else {
             None
