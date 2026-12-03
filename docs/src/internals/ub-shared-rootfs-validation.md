@@ -1,5 +1,7 @@
 # Version mapping, review and reproduction
 
+[简体中文](ub-shared-rootfs-validation.zh-CN.md)
+
 ## Source and integration base
 
 The feature source is `feat/ub-demand-layered-source`, pinned to

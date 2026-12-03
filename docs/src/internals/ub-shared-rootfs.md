@@ -1,5 +1,7 @@
 # UB shared rootfs lower
 
+[简体中文](ub-shared-rootfs.zh-CN.md)
+
 This feature shares immutable OverlayBD rootfs lower blocks between two Linux
 ARM64 hosts. Each sandbox retains its own writable upper. Memory snapshots,
 GuestRAM, and attached volumes keep their existing paths.

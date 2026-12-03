@@ -1,5 +1,7 @@
 # Two-node UB rootfs deployment
 
+[简体中文](ub-shared-rootfs-deployment.zh-CN.md)
+
 This runbook deploys the Direct I/O shared lower path. Commands are examples to
 execute on the target hosts after reviewing their current state. Do not apply
 host-wide cleanup to an active or unknown UB deployment. First read
