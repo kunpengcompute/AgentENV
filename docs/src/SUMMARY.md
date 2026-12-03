@@ -88,3 +88,7 @@
 - [Proxy Design](./internals/proxy-design.md)
 - [Distributed Control Plane](./internals/services.md)
 - [P2P Artifact Transport](./internals/p2p-design.md)
+
+- [UB shared rootfs lower](internals/ub-shared-rootfs.md)
+  - [Deployment](internals/ub-shared-rootfs-deployment.md)
+  - [Validation and reproduction](internals/ub-shared-rootfs-validation.md)
