@@ -151,6 +151,7 @@ jobs:
           cargo build --release --locked \
             -p agentenv --bin server \
             -p uvm-ublk-daemon --bin uvm-ublk-daemon \
+            -p agentenv-ub-provider --bin agentenv-ub-provider \
             --features vendored-openssl
 
       - name: Stage artifacts
@@ -159,11 +160,14 @@ jobs:
 
           for MODE in ${{ matrix.modes }}; do
             BUNDLE="dist/bundle-$MODE"
-            mkdir -p "$BUNDLE/ublk"
+            mkdir -p "$BUNDLE/ublk" "$BUNDLE/ub"
             cp target/release/server "$BUNDLE/server"
             strip "$BUNDLE/server"
             cp target/release/uvm-ublk-daemon "$BUNDLE/ublk/uvm-ublk-daemon"
             strip "$BUNDLE/ublk/uvm-ublk-daemon"
+            cp target/release/agentenv-ub-provider "$BUNDLE/ub/agentenv-ub-provider"
+            strip "$BUNDLE/ub/agentenv-ub-provider"
+            cp deploy/ub/*.service "$BUNDLE/ub/"
             cp config/default.toml "$BUNDLE/default.toml"
 
             sed -i \

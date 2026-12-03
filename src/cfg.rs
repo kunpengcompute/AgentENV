@@ -377,6 +377,11 @@ pub struct DiskRateLimitConfig {
 
 #[derive(Debug, Config, Clone)]
 pub struct SnapshotConfig {
+    /// Select local lower files or shared immutable lower blocks.
+    #[config(default = "local", env = "AENV_ROOTFS_BACKING_MODE")]
+    pub rootfs_backing_mode: RootfsBackingMode,
+    #[config(env = "AENV_UB_SHARED_BROKER", parse_env = parse_required_path)]
+    pub shared_broker: Option<PathBuf>,
     #[config(
         env = "AENV_SNAPSHOT_LOCAL_CACHE_PATH",
         parse_env = parse_required_path,
@@ -395,6 +400,13 @@ pub struct SnapshotConfig {
     pub publish_compression: SnapshotPublishCompressionConfig,
     #[config(nested)]
     pub memory_startup_pack: SnapshotStartupPackConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootfsBackingMode {
+    Local,
+    UbShared,
 }
 
 #[derive(Debug, Config, Clone)]
@@ -1087,6 +1099,7 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        self.validate_rootfs_backing()?;
         self.validate_pool_config()?;
         self.image.cache.gc.validate()?;
         NetworkConfig::validate(&self.network)?;
@@ -1102,6 +1115,22 @@ impl AppConfig {
         self.validate_disk_rate_limit()?;
         self.validate_volume_limits()?;
         self.validate_template_builder()?;
+        Ok(())
+    }
+
+    fn validate_rootfs_backing(&self) -> Result<()> {
+        if self.snapshot.rootfs_backing_mode == RootfsBackingMode::UbShared {
+            if !self
+                .snapshot
+                .shared_broker
+                .as_ref()
+                .is_some_and(|p| p.is_absolute())
+            {
+                bail!("ub_shared requires an absolute snapshot.shared_broker");
+            }
+        } else if self.snapshot.shared_broker.is_some() {
+            bail!("shared_broker requires ub_shared mode");
+        }
         Ok(())
     }
 
@@ -1551,6 +1580,17 @@ impl SandboxProxyConfig {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn shared_rootfs_requires_only_a_node_local_broker() {
+        let mut config = AppConfig::default();
+        config.snapshot.rootfs_backing_mode = RootfsBackingMode::UbShared;
+        assert!(config.validate_rootfs_backing().is_err());
+        config.snapshot.shared_broker = Some(std::env::temp_dir().join("shared.sock"));
+        assert!(config.validate_rootfs_backing().is_ok());
+        config.snapshot.rootfs_backing_mode = RootfsBackingMode::Local;
+        assert!(config.validate_rootfs_backing().is_err());
+    }
 
     #[test]
     fn bundled_default_config_loads() -> Result<()> {

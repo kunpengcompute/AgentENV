@@ -194,6 +194,7 @@ pub struct FirecrackerSandbox {
     current_custom_extension_params: Option<CustomExtensionParams>,
     envd_instance: Option<EnvdInstance>,
     rootfs_runtime: Option<OverlaybdRuntimeHandle>,
+    rootfs_uses_ub: bool,
     mem_ublk_device: Option<SharedReadOnlyDevice>,
     startup_prefetch_task: Option<super::startup_pack::LocalStartupPrefetch>,
     tools_ublk_device: Option<SharedReadOnlyDevice>,
@@ -1506,6 +1507,15 @@ impl FirecrackerSandbox {
         self.frozen_volume_mounts.clear();
 
         // Cleanup ublk device (must happen after FC stop, before network cleanup)
+        if self.rootfs_uses_ub {
+            if let Some(runtime) = self.rootfs_runtime.as_ref() {
+                UblkDeviceManager::global()
+                    .delete_device(&runtime.device)
+                    .await
+                    .context("delete UB-backed rootfs device")?;
+                self.rootfs_runtime = None;
+            }
+        }
         if let Some(runtime) = self.rootfs_runtime.take() {
             if let Err(e) = UblkDeviceManager::global()
                 .release_device(&runtime.device)
@@ -1861,6 +1871,7 @@ impl FirecrackerSandbox {
             current_custom_extension_params,
             envd_instance: None,
             rootfs_runtime: None,
+            rootfs_uses_ub: false,
             startup_prefetch_task: None,
             mem_ublk_device: None,
             tools_ublk_device: None,
@@ -1896,9 +1907,14 @@ impl FirecrackerSandbox {
             .as_ref()
             .context("fresh sandbox rootfs image config is missing")?;
         let runtime_dir = work_dir.join("overlaybd");
+        let rootfs_source = crate::snapshot::runtime_support::resolve_ub_runtime_config(
+            &rootfs_image_config.image_config_path,
+            "rootfs",
+        )
+        .await?;
         let runtime_device = UblkDeviceManager::global()
             .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                source_image_config: &rootfs_image_config.image_config_path,
+                source_image_config: &rootfs_source,
                 global_config: &global_cfg_path,
                 runtime_dir: &runtime_dir,
                 read_only: rootfs_image_config.read_only,
@@ -1909,11 +1925,20 @@ impl FirecrackerSandbox {
             })
             .await
             .context("create user image overlaybd runtime device")?;
-        self.rootfs_image_config_path = Some(rootfs_image_config.image_config_path.clone());
+        self.rootfs_uses_ub = rootfs_source != rootfs_image_config.image_config_path;
+        self.rootfs_image_config_path = Some(rootfs_source);
         let device_path = runtime_device.device.device_path().to_path_buf();
         let symlink_result = std::os::unix::fs::symlink(&device_path, &user_image_symlink)
             .context("symlink user-rootfs to ublk device");
         if let Err(err) = symlink_result {
+            if self.rootfs_uses_ub {
+                self.rootfs_runtime = Some(OverlaybdRuntimeHandle {
+                    device: runtime_device.device,
+                    image_config_path: runtime_device.image_config_path,
+                    actual_virtual_size: runtime_device.actual_virtual_size,
+                });
+                return Err(err);
+            }
             if let Err(release_err) = UblkDeviceManager::global()
                 .release_device(&runtime_device.device)
                 .await
@@ -2137,13 +2162,23 @@ impl FirecrackerSandbox {
         self.link_tools_drive(&config.common, fc_cwd)?;
 
         // ── User image: restore overlaybd via ublk ──
+        if config.common.ublk_config.is_none()
+            && crate::snapshot::runtime_support::rootfs_backing_enabled()?
+        {
+            anyhow::bail!("UB rootfs backing requires a ublk rootfs device");
+        }
         if config.common.ublk_config.is_some() {
             let user_image_symlink = fc_cwd.join(USER_ROOTFS_DRIVE_PATH);
             let global_cfg_path = global_config.ublk.overlaybd.global_config_path.clone();
             let runtime_dir = fc_cwd.join("overlaybd");
+            let rootfs_source = crate::snapshot::runtime_support::resolve_ub_runtime_config(
+                &rootfs_image_config.image_config_path,
+                "rootfs",
+            )
+            .await?;
             let runtime_device = UblkDeviceManager::global()
                 .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {
-                    source_image_config: &rootfs_image_config.image_config_path,
+                    source_image_config: &rootfs_source,
                     global_config: &global_cfg_path,
                     runtime_dir: &runtime_dir,
                     read_only: rootfs_image_config.read_only,
@@ -2154,11 +2189,20 @@ impl FirecrackerSandbox {
                 })
                 .await
                 .context("create user image overlaybd runtime device for resume")?;
-            self.rootfs_image_config_path = Some(rootfs_image_config.image_config_path.clone());
+            self.rootfs_uses_ub = rootfs_source != rootfs_image_config.image_config_path;
+            self.rootfs_image_config_path = Some(rootfs_source);
             let device_path = runtime_device.device.device_path().to_path_buf();
             let symlink_result = std::os::unix::fs::symlink(&device_path, &user_image_symlink)
                 .context("symlink user-rootfs to ublk device for resume");
             if let Err(err) = symlink_result {
+                if self.rootfs_uses_ub {
+                    self.rootfs_runtime = Some(OverlaybdRuntimeHandle {
+                        device: runtime_device.device,
+                        image_config_path: runtime_device.image_config_path,
+                        actual_virtual_size: runtime_device.actual_virtual_size,
+                    });
+                    return Err(err);
+                }
                 if let Err(release_err) = UblkDeviceManager::global()
                     .release_device(&runtime_device.device)
                     .await

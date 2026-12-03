@@ -1,0 +1,12 @@
+[Unit]
+Description=AgentENV UB device and missing-unit worker
+Requires=agentenv-ub-sdk.service
+After=agentenv-ub-sdk.service
+Before=aenv.service
+ConditionPathExists=/etc/aenv/ub/device.json
+
+[Service]
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/local/bin/agentenv-ub-provider root /etc/aenv/ub/device.json

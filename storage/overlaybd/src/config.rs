@@ -9,6 +9,8 @@ const DEFAULT_LOG_ROTATE_NUM: i32 = 3;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LayerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_broker: Option<PathBuf>,
     pub gzip_index: String,
     pub file: String,
     pub target_file: String,
@@ -19,6 +21,105 @@ pub struct LayerConfig {
     pub uuid: String,
     pub target_digest: String,
     pub size: u64,
+}
+
+pub fn shared_runtime_view(image_path: &Path, broker: &Path) -> Result<PathBuf> {
+    ensure!(broker.is_absolute(), "expected absolute broker path");
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let mut raw = Vec::new();
+    std::fs::File::open(image_path)?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() <= 1024 * 1024,
+        "runtime image config is too large"
+    );
+    let document: serde_json::Value = serde_json::from_slice(&raw)?;
+    if let Some(lowers) = document.get("lowers").and_then(serde_json::Value::as_array) {
+        ensure!(
+            lowers.iter().all(|layer| ["ub", "demand"]
+                .iter()
+                .all(|key| layer.get(*key).is_none_or(serde_json::Value::is_null))),
+            "legacy UB/index annotations conflict with shared lower mode"
+        );
+    }
+    let mut cfg: ImageConfig = serde_json::from_slice(&raw)?;
+    resolve_image_config_local_paths(image_path, &mut cfg);
+    for layer in &mut cfg.lowers {
+        ensure!(layer.size > 0, "conflicting shared lower");
+        crate::backend::shared_lower::BlockRead {
+            digest: layer.digest.clone(),
+            file_bytes: layer.size,
+            offset: 0,
+            bytes: 1,
+        }
+        .validate()?;
+        layer.shared_broker = Some(path.to_owned());
+        layer.file.clear();
+        layer.dir.clear();
+        layer.repo_blob_url.clear();
+    }
+    cfg.acceleration_layer = false;
+    cfg.record_trace_path.clear();
+    validate_image_config(&cfg)?;
+    let serialized = serde_json::to_vec_pretty(&cfg)?;
+    let key = format!("{:x}", Sha256::digest(&serialized));
+    let parent = image_path
+        .parent()
+        .context("runtime config has no parent")?;
+    let prefix = "shared";
+    let view = parent.join(format!(".{prefix}-view-{key}.json"));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temporary = parent.join(format!(
+        ".ub-view-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    struct Pending {
+        file: Option<std::fs::File>,
+        path: PathBuf,
+    }
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut pending = Pending {
+        file: Some(options.open(&temporary)?),
+        path: temporary.clone(),
+    };
+    let file = pending
+        .file
+        .as_mut()
+        .context("runtime config temporary file missing")?;
+    file.write_all(&serialized)?;
+    file.sync_all()?;
+    pending.file.take();
+    match std::fs::hard_link(&temporary, &view) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(&view)?;
+            ensure!(
+                metadata.file_type().is_file() && metadata.len() == serialized.len() as u64,
+                "existing UB runtime view has unexpected type/length"
+            );
+            ensure!(
+                std::fs::read(&view)? == serialized,
+                "existing UB runtime view changed"
+            );
+        }
+        Err(error) => return Err(error).context("publish immutable UB runtime config view"),
+    }
+    Ok(view)
 }
 
 impl LayerConfig {
@@ -693,11 +794,34 @@ pub fn validate_image_config(cfg: &ImageConfig) -> Result<()> {
     );
 
     for layer in &cfg.lowers {
+        if let Some(broker) = &layer.shared_broker {
+            ensure!(
+                broker.is_absolute() && broker.as_os_str().as_encoded_bytes().len() < 108,
+                "invalid shared broker socket"
+            );
+            crate::backend::shared_lower::BlockRead {
+                digest: layer.digest.clone(),
+                file_bytes: layer.size,
+                offset: 0,
+                bytes: 1,
+            }
+            .validate()?;
+            ensure!(
+                layer.file.is_empty()
+                    && layer.dir.is_empty()
+                    && layer.repo_blob_url.is_empty()
+                    && !cfg.acceleration_layer
+                    && cfg.record_trace_path.is_empty(),
+                "shared lower must use bounded on-demand reads"
+            );
+        }
+
         ensure!(
             !layer.file.is_empty() || !layer.digest.is_empty() || !layer.dir.is_empty(),
             "each lower must provide at least one of file/dir/digest"
         );
-        let is_remote = layer.file.is_empty() && !layer.digest.is_empty();
+        let is_remote =
+            layer.shared_broker.is_none() && layer.file.is_empty() && !layer.digest.is_empty();
         ensure!(
             !(is_remote && layer.effective_repo_blob_url(&cfg.repo_blob_url).is_empty()),
             "repoBlobUrl is required for remote lower layers"
@@ -1241,6 +1365,7 @@ mod tests {
                 index: "./upper.index".to_string(),
                 data: "./upper.data".to_string(),
                 target: String::new(),
+                shared_broker: None,
                 gzip_index: String::new(),
             },
             result_file: "./result.txt".to_string(),
@@ -1266,5 +1391,42 @@ mod tests {
         assert_eq!(cfg.upper.mode, Some(UpperMode::LogStructured));
         assert_eq!(cfg.result_file, "/tmp/agentenv/overlaybd/result.txt");
         assert_eq!(cfg.record_trace_path, "/tmp/agentenv/overlaybd/trace.log");
+    }
+}
+
+#[cfg(test)]
+mod shared_runtime_tests {
+    use super::*;
+    #[test]
+    fn shared_view_preserves_template_identity_and_private_upper() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = std::env::temp_dir().join("aenv-shared.sock");
+        for marker in ["a", "b"] {
+            let cfg = ImageConfig {
+                lowers: vec![LayerConfig {
+                    digest: format!("sha256:{}", marker.repeat(64)),
+                    size: 4096,
+                    file: "/missing/local/lower".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let source = dir.path().join(format!("{marker}.json"));
+            std::fs::write(&source, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let view = shared_runtime_view(&source, &broker).unwrap();
+            assert_eq!(view, shared_runtime_view(&source, &broker).unwrap());
+            let bound: ImageConfig = serde_json::from_slice(&std::fs::read(view).unwrap()).unwrap();
+            assert_eq!(bound.upper, cfg.upper);
+            assert_eq!(bound.lowers[0].digest, cfg.lowers[0].digest);
+            assert_eq!(
+                bound.lowers[0].shared_broker.as_deref(),
+                Some(broker.as_path())
+            );
+            assert!(bound.lowers[0].file.is_empty() && bound.lowers[0].dir.is_empty());
+            let mut legacy = serde_json::to_value(&cfg).unwrap();
+            legacy["lowers"][0]["demand"] = serde_json::json!({});
+            std::fs::write(&source, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert!(shared_runtime_view(&source, &broker).is_err());
+        }
     }
 }

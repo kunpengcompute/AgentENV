@@ -1,0 +1,14 @@
+[Unit]
+Description=AgentENV UB SDK role
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/aenv/ub/sdk.json
+
+[Service]
+User=aenv
+Group=aenv
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ExecStart=/usr/local/bin/agentenv-ub-provider sdk /etc/aenv/ub/sdk.json
