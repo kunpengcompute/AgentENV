@@ -308,8 +308,10 @@ UB_SDK_CXXFLAGS ?=
 UB_SDK_LDFLAGS ?= -lubs_mem
 .PHONY: build-ub-adapter test-ub-adapter
 build-ub-adapter:
+	mkdir -p target
 	$(CXX) -std=c++17 -O2 -fPIC -shared -pthread $(UB_SDK_CXXFLAGS) storage/ub-demand/sdk_adapter.cpp $(UB_SDK_LDFLAGS) -o target/libaenv-ub.so
 
 test-ub-adapter:
+	mkdir -p target
 	$(CXX) -std=c++17 -pthread -Istorage/ub-demand/tests/mock-sdk storage/ub-demand/tests/adapter_capacity.cpp -o target/adapter-capacity
 	./target/adapter-capacity

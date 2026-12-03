@@ -1,5 +1,5 @@
 [Unit]
-Description=AgentENV UB device and missing-unit worker
+Description=AgentENV shared rootfs Provider root role
 Requires=agentenv-ub-sdk.service
 After=agentenv-ub-sdk.service
 Before=aenv.service

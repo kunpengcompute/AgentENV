@@ -93,23 +93,23 @@ custodian; restricted images/traces are not part of this PR. Input SHA-256:
 
 | Item | Reference condition |
 |---|---|
-| Scale | Same55 templates on each host,55 concurrent sandboxes/host,110 total |
-| Sandbox resources | 2 vCPU,4096 MiB each |
-| Host | Dual Kunpeng9507592C,192 physical cores/384 threads,4 NUMA, approximately1505.29 GiB MemTotal; NVMe/ext4 |
-| Lower set |307 unique raw files,637 template references,66,793,914,368 actual bytes |
-| Workload |4598 input records including55 terminators;4543 executed actions/host |
-| Timing | Original action order/delays and login-shell contract; Guest300s/CLI330s command deadlines |
-| UB | Fresh two-node run;64 GiB budget,128 MiB pools,256 KiB units,4 GiB windows; ublk capacity2048 |
-| Cold state | Evict only the selected lower files after preparation and verify mincore residency0; UB pools/bindings0. Do not assume a process restart creates a cold state |
-| Execution | Start both55-way batches; preserve local endpoint before external rendezvous; retain failure/cancellation results; delete only after endpoint collection |
+| Scale | Same 55 templates on each host, 55 concurrent sandboxes/host, 110 total |
+| Sandbox resources | 2 vCPU, 4096 MiB each |
+| Host | Dual Kunpeng 950 7592C, 192 physical cores/384 threads, 4 NUMA, approximately 1505.29 GiB MemTotal; NVMe/ext4 |
+| Lower set | 307 unique raw files, 637 template references, 66,793,914,368 actual bytes |
+| Workload | 4598 input records including 55 terminators; 4543 executed actions/host |
+| Timing | Original action order/delays and login-shell contract; Guest 300s/CLI 330s command deadlines |
+| UB | Fresh two-node run; 64 GiB budget, 128 MiB pools, 256 KiB units, 4 GiB windows; ublk capacity 2048 |
+| Cold state | Evict only the selected lower files after preparation and verify mincore residency 0; UB pools/bindings 0. Do not assume a process restart creates a cold state |
+| Execution | Start both 55-way batches; preserve local endpoint before external rendezvous; retain failure/cancellation results; delete only after endpoint collection |
 | Functional result | Every sandbox and action accounted for; distinguish business nonzero exits from platform timeout/transport failure |
 | Capacity | Compare both hosts' lower residency plus global unique UB allocated bytes at the same labeled stage; READY is effective payload, not allocated capacity |
 | Other memory | Report upper, memory-snapshot backing, GuestRAM, services and Host metrics separately; do not add overlapping RSS/PSS/Cached |
 | Statistics | One run per mode; replay includes deliberate delay; no statistical-significance or pure-I/O-speed claims |
 
-Reference run: both hosts completed55 trajectories/4543 actions,555 business
+Reference run: both hosts completed 55 trajectories/4543 actions, 555 business
 nonzero exits each, no platform timeout/transport failures. Both lower-file
-residencies were0; unique UB allocation12.25 GiB, versus local lower residency
+residencies were 0; unique UB allocation 12.25 GiB, versus local lower residency
 22.17 GiB. This is a lower-specific historical result, not this PR's new result.
 The original Direct I/O run retained its pool at the measurement endpoint;
 normal retirement must be verified independently during new deployment.

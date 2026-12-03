@@ -16,8 +16,8 @@
   },
   "tlsServer": null,
   "sdk": {
-    "uid": 1001,
-    "gid": 1001,
+    "uid": 0,
+    "gid": 0,
     "region": "REPLACE_WITH_SDK_REGION",
     "adapter": "/usr/local/lib/aenv/libaenv-ub.so",
     "adapterSha256": "REPLACE_WITH_ADAPTER_SHA256",
@@ -33,7 +33,7 @@
     "kernelRelease": "REPLACE_WITH_UNAME_R",
     "moduleSrcversion": "REPLACE_WITH_OBMM_SRCVERSION",
     "bootId": "REPLACE_WITH_CURRENT_BOOT_ID",
-    "enginePid": 1,
+    "enginePid": 0,
     "sharedBlocks": true
   }
 }

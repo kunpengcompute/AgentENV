@@ -39,7 +39,8 @@ cat /sys/module/obmm/srcversion
 sha256sum /usr/local/lib/aenv/libaenv-ub.so
 ```
 
-通过服务管理器取得真实UB引擎PID。示例中的`enginePid = 1`必须替换，不能直接使用。
+通过服务管理器取得真实UB引擎PID。示例中的`enginePid = 0`是无效占位值，必须替换。SDK UID/GID也使用0占位，
+必须替换为普通SDK账号；配置校验会拒绝0。
 每次启动均需确保模块srcversion及当前boot ID与配置一致。
 
 ## 2. 完成双节点配置
@@ -130,6 +131,16 @@ shared_broker = "/run/aenv-ub/root/shared.sock"
 broker路径应与Provider配置一致。其余Server配置、快照仓、daemon及Firecracker路径沿用正常部署。
 两端统一使用宿主网络及API端口8000，并将CLI认证指向本节点Server。
 `API_ADDR=0.0.0.0:8000`是显式示例，访问保护遵循原部署要求。
+
+完成正常宿主机初始化后，前台启动Server的显式示例为：
+
+```bash
+API_ADDR=0.0.0.0:8000 server --config /etc/aenv/config.toml
+```
+
+使用配置的Server账号及仓库要求的capabilities运行。
+broker的`readerUid/Gid`应匹配实际daemon账号，不应直接假设与SDK账号相同。
+示例reader UID/GID为0，对应特权daemon；普通账号运行daemon时，替换这两个值并调整目录遍历权限。
 
 按仓库已有机制启动daemon和Server，检查API健康、`aenv template ls`及`aenv ls`。
 CLI若连接了其他节点，不能据此证明本节点Server正在运行。

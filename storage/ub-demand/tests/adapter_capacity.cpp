@@ -1,6 +1,6 @@
 // Build actual adapter against the isolated fixture; never deploy this test.
 // g++ -std=c++17 -I storage/ub-demand/tests/mock-sdk -pthread
-//   storage/ub-demand/tests/adapter_capacity.cpp -o /private/adapter-capacity
+//   storage/ub-demand/tests/adapter_capacity.cpp -o target/adapter-capacity
 #include "../sdk_adapter.cpp"
 #include <cassert>
 #include <string>

@@ -44,8 +44,10 @@ cat /sys/module/obmm/srcversion
 sha256sum /usr/local/lib/aenv/libaenv-ub.so
 ```
 
-Obtain the actual UB engine PID from its service supervisor. `enginePid = 1` in
-an example is a mandatory replacement, not a usable engine selection. Module
+Obtain the actual UB engine PID from its service supervisor. `enginePid = 0` in
+an example is an invalid sentinel, not a usable engine selection. The example
+SDK UID/GID are also0 and must be replaced by the ordinary SDK account; validation
+rejects them. Module
 srcversion and current boot ID must match the configuration at every new startup.
 
 ## 2. Complete the per-node configuration
@@ -140,6 +142,17 @@ of the ordinary Server configuration, snapshot store, daemon executable and
 Firecracker paths. Configure host network and API port 8000 consistently; authenticate
 CLI against that host's Server. `API_ADDR=0.0.0.0:8000` is an explicit example;
 protect API access according to the normal deployment guide.
+
+For a foreground Server (after normal host provisioning), an explicit example is:
+
+```bash
+API_ADDR=0.0.0.0:8000 server --config /etc/aenv/config.toml
+```
+
+Run as the configured Server account, with the repository's required capabilities.
+The broker `readerUid/Gid` must match the actual daemon, not the SDK account by
+assumption. The example uses reader UID/GID0 for a privileged daemon; replace
+these and the directory traversal permissions for an ordinary daemon.
 
 Start the daemon/Server through the repository's existing deployment mechanism.
 Check API health, `aenv template ls`, and `aenv ls` on each host. A CLI pointed at
