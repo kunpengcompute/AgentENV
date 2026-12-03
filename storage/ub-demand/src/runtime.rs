@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -519,7 +519,6 @@ struct Device {
     coordinator: CoordinatorClient,
     state: Mutex<DeviceState>,
     readers: Arc<Mutex<Readers>>,
-    stop: AtomicBool,
     drain_gate: Mutex<()>,
 }
 
@@ -820,7 +819,6 @@ impl Device {
                 self.shared_bytes.load(Ordering::Relaxed)
             );
         }
-        self.stop.store(true, Ordering::Release);
         let mut state = lock(&self.state)?;
         ensure!(!state.faulted, "miss completion could not be confirmed");
         state.draining = true;
@@ -944,7 +942,6 @@ pub fn serve_root(config: Arc<Config>) -> Result<()> {
             drain_receipt: None,
         }),
         readers: Default::default(),
-        stop: AtomicBool::new(false),
         drain_gate: Mutex::new(()),
     });
     let control_device = device.clone();
@@ -957,11 +954,7 @@ pub fn serve_root(config: Arc<Config>) -> Result<()> {
         {
             let mut state = lock(&device.state)?;
             device.phase(&mut state, "create_volume_intent", volume.to_string())?;
-            let initial_bytes = if config.device.shared_blocks {
-                device.image_bytes.min(DEVICE_BYTES)
-            } else {
-                device.image_bytes
-            };
+            let initial_bytes = device.image_bytes.min(DEVICE_BYTES);
             device.obmm.create_sparse(volume, initial_bytes)?;
         }
         let status = device.obmm.query(volume)?;
@@ -972,30 +965,24 @@ pub fn serve_root(config: Arc<Config>) -> Result<()> {
             } => Ok(both_ready.then_some(())),
             _ => bail!("coordinator admission closed before device startup"),
         })?;
-        if config.device.shared_blocks {
-            let mut readers = lock(&device.readers)?;
-            let file = Arc::new(open_device_lower(
-                &status,
-                device.image_bytes.min(DEVICE_BYTES),
-            )?);
-            readers.shared_file = Some(file.clone());
-            readers.open = true;
-            drop(readers);
-            let mut state = lock(&device.state)?;
-            state.shared_windows.insert(0, (volume, file));
-            device.phase(&mut state, "serving", "shared immutable blocks".to_owned())?;
-            return Ok(());
-        }
-        unreachable!("configuration requires shared blocks");
+        let mut readers = lock(&device.readers)?;
+        let file = Arc::new(open_device_lower(
+            &status,
+            device.image_bytes.min(DEVICE_BYTES),
+        )?);
+        readers.shared_file = Some(file.clone());
+        readers.open = true;
+        drop(readers);
+        let mut state = lock(&device.state)?;
+        state.shared_windows.insert(0, (volume, file));
+        device.phase(&mut state, "serving", "shared immutable blocks".to_owned())?;
+        Ok(())
     })();
     if let Err(error) = result {
         device.fault(&error);
         return Err(error);
     }
-    if config.device.shared_blocks {
-        return shared_listener(broker, device);
-    }
-    unreachable!("configuration requires shared blocks")
+    shared_listener(broker, device)
 }
 
 pub fn drain(config: &Config) -> Result<()> {
