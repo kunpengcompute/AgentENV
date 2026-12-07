@@ -6,8 +6,10 @@
 
 功能来源为`feat/ub-demand-layered-source`，固定提交
 `862fad865713c97f0c81e04cf50967a08aab847c`。
-PR基于`master`的`f0ab9d9e3a28cc28ee2e9d3fdfb16a499a215c7f`整理；
-master只是集成基底，不是UB功能代码来源。本次未引入memfile分支。
+本次官方PR基于`boostkit/AgentENV:cow_1205`的
+`8d3893bb6ed9cdde281d0cbc2673f4d5a90e4c85`，移入已整理分支`ubshare-rootfs`的
+`663ef3b9c72e22e42b66ad0d85cc18e3e87429e3`。原整理基底为`master`的
+`f0ab9d9e3a28cc28ee2e9d3fdfb16a499a215c7f`。集成基底不是UB功能代码来源。本次未引入memfile分支。
 
 已通过的双节点Direct I/O版55模板实验使用以下混合构建组合：
 
@@ -112,3 +114,12 @@ lower文件驻留两端均为0，唯一UB分配12.25 GiB；local两端lower驻�
 pool/slot/hash/origin及清理证据与产物摘要保存在私有证据中。
 原始负载和完整SDK构建来源仍是外部复现前提。
 不得替换为合成负载后声称复现了原收益。
+
+## 官方集成与下一轮55模板测试
+
+官方基底新增了upper数据Direct I/O及vPause pageout worker调整，本分支均保留，
+没有回退到历史实验状态。因此这是新的待测版本：沿用原输入和条件，重新构建所需产物，
+记录新摘要，先完成原生构建、测试及最小共享/回收验证，再执行55并发轨迹。
+
+新local/UB性能对照应使用同一集成基底，避免将改变upper I/O后的UB版与旧local结果
+当作严格配对实验。历史22.17/12.25 GiB数据仅作参考，不代表本次官方PR版本已经复现。

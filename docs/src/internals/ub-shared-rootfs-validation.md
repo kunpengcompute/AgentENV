@@ -5,9 +5,11 @@
 ## Source and integration base
 
 The feature source is `feat/ub-demand-layered-source`, pinned to
-`862fad865713c97f0c81e04cf50967a08aab847c`. This PR is based on `master`
-`f0ab9d9e3a28cc28ee2e9d3fdfb16a499a215c7f`; master is the integration base,
-not the source of the UB implementation. No memfile branch was imported.
+`862fad865713c97f0c81e04cf50967a08aab847c`. This official PR is based on `boostkit/AgentENV:cow_1205` at
+`8d3893bb6ed9cdde281d0cbc2673f4d5a90e4c85`. It imports the cleaned
+`ubshare-rootfs` revision `663ef3b9c72e22e42b66ad0d85cc18e3e87429e3`,
+originally prepared on `master` at `f0ab9d9e3a28cc28ee2e9d3fdfb16a499a215c7f`.
+The integration base is not the source of the UB implementation. No memfile branch was imported.
 
 The reference two-node Direct I/O 55-template test used a mixed, verified build:
 
@@ -119,3 +121,14 @@ endpoint timestamps, source direct counters, pool/slot/hash/origin evidence and
 cleanup evidence private with artifact hashes. The workload and full SDK build
 provenance remain external reproduction prerequisites. Do not substitute a
 synthetic workload and claim the original benefit was reproduced.
+
+## Official integration and next55-template run
+
+The official base also contains upper-data Direct I/O and vPause pageout worker
+changes. Both are retained, not reverted to the historical experiment version.
+Consequently this branch is a new test version: preserve the historical input
+and conditions, rebuild all required artifacts, and record their new hashes.
+Run native build/tests and minimal sharing/retirement checks before55-way replay.
+For a new local/UB performance comparison, use this same integrated base for both
+modes; do not compare a changed upper-I/O path against old local numbers as a
+strict controlled pair. Historical22.17/12.25 GiB values remain reference only.
