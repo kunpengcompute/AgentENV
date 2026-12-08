@@ -55,7 +55,7 @@ pub fn shared_runtime_view(image_path: &Path, broker: &Path) -> Result<PathBuf> 
             bytes: 1,
         }
         .validate()?;
-        layer.shared_broker = Some(path.to_owned());
+        layer.shared_broker = Some(broker.to_owned());
         layer.file.clear();
         layer.dir.clear();
         layer.repo_blob_url.clear();
