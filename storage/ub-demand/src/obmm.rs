@@ -455,7 +455,6 @@ fn parse_device(text: &str) -> Result<(u32, u32)> {
     Ok((major.parse()?, minor.parse()?))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 fn cvt(result: libc::c_int) -> io::Result<()> {
     if result < 0 {
         Err(io::Error::last_os_error())
