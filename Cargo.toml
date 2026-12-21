@@ -25,6 +25,7 @@ members = [
     "storage/overlaybd",
     "storage/ublk",
     "storage/ublk-daemon",
+    "storage/ub-demand",
 ]
 
 [workspace.package]

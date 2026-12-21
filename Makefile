@@ -72,10 +72,10 @@ TARGET_PROFILE_DIR = $${CARGO_TARGET_DIR:-$$(pwd)/target}/$(PROFILE)
 all: build
 
 build:
-	$(CARGO) build
+	$(CARGO) build -p agentenv -p agentenv-ub-provider
 
 release:
-	$(CARGO) build --release
+	$(CARGO) build --release -p agentenv -p agentenv-ub-provider
 
 build-server:
 	$(CARGO) build -p agentenv --bin server
@@ -120,6 +120,7 @@ test: test-agent test-envd test-ublk
 test-unit:
 	$(CARGO) test -p agentenv -p envd -p linux-cap --lib
 	$(CARGO) test -p aenv --bin aenv
+	$(CARGO) test -p agentenv-ub-provider
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p agentenv --lib -- --ignored
 	$(CAPABILITY_TEST_ENV) $(CAPABILITY_RUNNER) $(CARGO) test -p uvm-ublk -p uvm-ublk-daemon --lib
 	bash scripts/tests/verify-capability-runner.sh
@@ -301,3 +302,16 @@ docs: docs/src/openapi.yml
 
 docs-serve: docs/src/openapi.yml
 	mdbook serve docs --open
+
+# Requires the matching public UB SDK headers and libraries.
+UB_SDK_CXXFLAGS ?=
+UB_SDK_LDFLAGS ?= -lubs_mem
+.PHONY: build-ub-adapter test-ub-adapter
+build-ub-adapter:
+	mkdir -p target
+	$(CXX) -std=c++17 -O2 -fPIC -shared -pthread $(UB_SDK_CXXFLAGS) storage/ub-demand/sdk_adapter.cpp $(UB_SDK_LDFLAGS) -o target/libaenv-ub.so
+
+test-ub-adapter:
+	mkdir -p target
+	$(CXX) -std=c++17 -pthread -Istorage/ub-demand/tests/mock-sdk storage/ub-demand/tests/adapter_capacity.cpp -o target/adapter-capacity
+	./target/adapter-capacity

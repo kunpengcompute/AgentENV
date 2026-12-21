@@ -560,8 +560,24 @@ impl ImageFile {
         layer: LayerConfig,
         index: usize,
     ) -> Result<OpenedLowerLayer> {
-        let local_path = Self::open_localfile_path(&layer).await?;
-        let mut opened = if let Some(local_path) = local_path {
+        let demand = layer.shared_broker.is_some();
+        let local_path = if demand {
+            None
+        } else {
+            Self::open_localfile_path(&layer).await?
+        };
+        let mut opened = if let Some(path) = &layer.shared_broker {
+            let (digest, size, broker) = (layer.digest.clone(), layer.size, path.clone());
+            let file = tokio::task::spawn_blocking(move || {
+                crate::backend::shared_lower::SharedLowerFile::open(digest, size, broker)
+            })
+            .await??;
+            let file = new_tar_file_adaptor(Arc::new(file)).await?;
+            OpenedLowerLayer {
+                file: new_switch_file(file, false, None).await?,
+                download: None,
+            }
+        } else if let Some(local_path) = local_path {
             match Self::open_ro_file(&local_path, image_service).await {
                 Ok(file) => OpenedLowerLayer {
                     file,
@@ -584,8 +600,10 @@ impl ImageFile {
             .await?
         };
 
-        if let Some(prefetcher) = prefetcher {
-            opened.file = prefetcher.new_prefetch_file(opened.file, index as u32);
+        if !demand {
+            if let Some(prefetcher) = prefetcher {
+                opened.file = prefetcher.new_prefetch_file(opened.file, index as u32);
+            }
         }
 
         if !layer.target_file.is_empty()

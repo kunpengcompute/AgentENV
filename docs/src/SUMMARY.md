@@ -88,3 +88,11 @@
 - [Proxy Design](./internals/proxy-design.md)
 - [Distributed Control Plane](./internals/services.md)
 - [P2P Artifact Transport](./internals/p2p-design.md)
+
+- [UB shared rootfs lower](internals/ub-shared-rootfs.md)
+  - [Deployment](internals/ub-shared-rootfs-deployment.md)
+  - [Validation and reproduction](internals/ub-shared-rootfs-validation.md)
+
+- [UB共享rootfs lower（中文）](internals/ub-shared-rootfs.zh-CN.md)
+  - [双节点部署（中文）](internals/ub-shared-rootfs-deployment.zh-CN.md)
+  - [验证与复现（中文）](internals/ub-shared-rootfs-validation.zh-CN.md)

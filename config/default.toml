@@ -236,6 +236,9 @@ auto_resume_min_sandbox_timeout_secs = 300
 # persisted_sandbox_store_path = "$AENV_HOME/persisted-sandboxes"
 
 [snapshot]
+# Local remains the default; ub_shared requires an absolute broker socket.
+rootfs_backing_mode = "local"
+# shared_broker = "/run/aenv-ub/root/shared.sock"
 # Node-local cache for snapshot artifacts.
 # local_cache_path = "$AENV_HOME/snapshot-local-cache"
 

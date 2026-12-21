@@ -238,6 +238,33 @@ where
     write_image_config(destination, label, &image_config).await
 }
 
+pub(crate) fn rootfs_backing_enabled() -> RepositoryResult<bool> {
+    Ok(crate::cfg::ConfigManager::global_config()
+        .snapshot
+        .rootfs_backing_mode
+        == crate::cfg::RootfsBackingMode::UbShared)
+}
+
+pub(crate) async fn resolve_ub_runtime_config(
+    source: &Path,
+    kind: &str,
+) -> RepositoryResult<PathBuf> {
+    let snapshot = &crate::cfg::ConfigManager::global_config().snapshot;
+    if kind == "rootfs" && snapshot.rootfs_backing_mode == crate::cfg::RootfsBackingMode::UbShared {
+        let path = source.to_owned();
+        let broker = snapshot.shared_broker.clone().ok_or_else(|| {
+            RepositoryError::backend("shared rootfs", anyhow::anyhow!("missing broker"))
+        })?;
+        return tokio::task::spawn_blocking(move || {
+            overlaybd::config::shared_runtime_view(&path, &broker)
+        })
+        .await
+        .map_err(|e| RepositoryError::backend("join shared config binding", e))?
+        .map_err(|e| RepositoryError::backend("bind shared config", e));
+    }
+    Ok(source.to_path_buf())
+}
+
 /// Point a lower at its node-local placement as decided by the image store.
 ///
 /// The store owns the `file=` vs `dir=` rule: a remote-recoverable layer gets

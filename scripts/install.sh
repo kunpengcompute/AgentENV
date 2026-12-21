@@ -225,6 +225,13 @@ tar -xzf "$tmp_tarball" -C "$tmp_dir"
 sudo mkdir -p "$(dirname "$UBLK_DAEMON_PATH")"
 sudo install -m 0755 "$tmp_dir/server" "${INSTALL_DIR}/server"
 sudo install -m 0755 "$tmp_dir/ublk/uvm-ublk-daemon" "$UBLK_DAEMON_PATH"
+if [[ -f "$tmp_dir/ub/agentenv-ub-provider" ]]; then
+    sudo install -m 0755 "$tmp_dir/ub/agentenv-ub-provider" "${INSTALL_DIR}/agentenv-ub-provider"
+    if [[ -d /run/systemd/system ]]; then
+        sudo install -m 0644 "$tmp_dir/ub/agentenv-ub-sdk.service" /etc/systemd/system/
+        sudo install -m 0644 "$tmp_dir/ub/agentenv-ub-device.service" /etc/systemd/system/
+    fi
+fi
 
 if [[ -d "$tmp_dir/deps" ]]; then
     sudo rm -rf \

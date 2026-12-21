@@ -248,7 +248,10 @@ impl PosixFsRuntimeResolver {
     ) -> RepositoryResult<LayerConfig> {
         let path =
             PosixFsSnapshotArtifactLayout::managed_layer_path(&self.repository_root, &layer.digest);
-        if !path.exists() {
+        if !path.exists()
+            && !(artifact_prefix == "rootfs_layer"
+                && crate::snapshot::runtime_support::rootfs_backing_enabled()?)
+        {
             return Err(RepositoryError::ArtifactNotFound {
                 artifact: format!("{artifact_prefix}_{index} at {}", path.display()),
             });

@@ -1,0 +1,39 @@
+{
+  "run": "REPLACE_WITH_SHARED_32_HEX_RUN",
+  "node": "node-b",
+  "ownerNode": "node-a",
+  "peerNode": "node-a",
+  "rootSocket": "/run/aenv-ub/root/control.sock",
+  "sdkSocket": "/run/aenv-ub/sdk/control.sock",
+  "tlsClient": {
+    "endpoint": "192.0.2.10:7443",
+    "serverName": "ub-coordinator",
+    "files": {
+      "ca": "/etc/aenv/ub/tls/ca.crt",
+      "cert": "/etc/aenv/ub/tls/node-b.crt",
+      "key": "/etc/aenv/ub/tls/node-b.key"
+    }
+  },
+  "tlsServer": null,
+  "sdk": {
+    "uid": 0,
+    "gid": 0,
+    "region": "REPLACE_WITH_SDK_REGION",
+    "adapter": "/usr/local/lib/aenv/libaenv-ub.so",
+    "adapterSha256": "REPLACE_WITH_ADAPTER_SHA256",
+    "stateDir": "/var/lib/aenv-ub/sdk/run-NEW",
+    "logicalBudgetBytes": 68719476736,
+    "coverageLimitBytes": 68719476736
+  },
+  "device": {
+    "stateDir": "/var/lib/aenv-ub/root/run-NEW",
+    "brokerSocket": "/run/aenv-ub/root/shared.sock",
+    "readerUid": 0,
+    "readerGid": 0,
+    "kernelRelease": "REPLACE_WITH_UNAME_R",
+    "moduleSrcversion": "REPLACE_WITH_OBMM_SRCVERSION",
+    "bootId": "REPLACE_WITH_CURRENT_BOOT_ID",
+    "enginePid": 0,
+    "sharedBlocks": true
+  }
+}
